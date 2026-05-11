@@ -67,6 +67,9 @@ dependencies {
     debugImplementation(libs.androidx.ui.test.manifest)
 
     implementation("com.github.PhilJay:MPAndroidChart:v3.1.0")
+    implementation("androidx.media3:media3-ui:1.9.3")
+    implementation("androidx.media3:media3-datasource-rtmp:1.9.3")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.9.3")
     
     // Bluetooth permissions handling
     implementation("androidx.activity:activity-ktx:1.7.2")
