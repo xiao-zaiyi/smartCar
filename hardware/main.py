@@ -10,8 +10,43 @@ from typing import Optional
 
 try:
     import RPi.GPIO as GPIO
-except ImportError as exc:
-    raise RuntimeError("RPi.GPIO is required on the Raspberry Pi") from exc
+    GPIO_AVAILABLE = True
+except ImportError:
+    GPIO_AVAILABLE = False
+
+    class _MockGPIO:
+        BCM = "BCM"
+        OUT = "OUT"
+        IN = "IN"
+        LOW = 0
+        HIGH = 1
+        PUD_UP = "PUD_UP"
+
+        @staticmethod
+        def setwarnings(flag):
+            return None
+
+        @staticmethod
+        def setmode(mode):
+            return None
+
+        @staticmethod
+        def setup(pin, mode, pull_up_down=None):
+            return None
+
+        @staticmethod
+        def output(pin, value):
+            return None
+
+        @staticmethod
+        def input(pin):
+            return _MockGPIO.HIGH
+
+        @staticmethod
+        def cleanup():
+            return None
+
+    GPIO = _MockGPIO()
 
 try:
     import serial
@@ -58,6 +93,11 @@ MQ_SENSOR = 21
 class CarState:
     mode: str = "manual"
     motion: str = "stop"
+    sensor_data_source: str = "mock"
+    pwm: int = 0
+    buzzer_on: bool = False
+    buzzer_manual_override: bool = False
+    buzzer_manual_state: bool = False
     distance_cm: Optional[float] = None
     ir_left_blocked: bool = False
     ir_right_blocked: bool = False
@@ -91,6 +131,11 @@ class SmartCarController:
         self._dht_sensor = self._resolve_dht_sensor()
 
         self._setup_gpio()
+        self._set_sensor_data_source(self.state.sensor_data_source)
+
+    def _is_mock_source(self) -> bool:
+        with self._lock:
+            return self.state.sensor_data_source == "mock"
 
     def _resolve_dht_sensor(self):
         # 通过环境变量切换 DHT11 / DHT22，默认按 DHT11 处理
@@ -117,6 +162,8 @@ class SmartCarController:
         self.stop()
 
     def start(self) -> None:
+        if not GPIO_AVAILABLE:
+            logging.warning("RPi.GPIO not installed, running in development-safe mode")
         if self._dht_sensor is None:
             logging.warning("DHT sensor disabled: Adafruit_DHT not installed")
         else:
@@ -194,15 +241,32 @@ class SmartCarController:
         GPIO.output(IN2, GPIO.LOW)
         GPIO.output(IN3, GPIO.LOW)
         GPIO.output(IN4, GPIO.LOW)
-        GPIO.output(BUZZER, GPIO.LOW)
         with self._lock:
             self.state.motion = "stop"
 
     def buzzer_on(self) -> None:
         GPIO.output(BUZZER, GPIO.HIGH)
+        with self._lock:
+            self.state.buzzer_on = True
 
     def buzzer_off(self) -> None:
         GPIO.output(BUZZER, GPIO.LOW)
+        with self._lock:
+            self.state.buzzer_on = False
+
+    def _apply_buzzer_state(self, auto_requested: bool) -> None:
+        # 蜂鸣器支持两种来源：
+        # 1. App 手动开关，优先级最高，用户切换后保持不变
+        # 2. 自动安全策略，在未手动接管时根据传感器状态决定
+        with self._lock:
+            manual_override = self.state.buzzer_manual_override
+            manual_state = self.state.buzzer_manual_state
+
+        target_enabled = manual_state if manual_override else auto_requested
+        if target_enabled:
+            self.buzzer_on()
+        else:
+            self.buzzer_off()
 
     def _read_distance(self) -> Optional[float]:
         # HC-SR04 通过拉高 TRIG 触发一次测距，再根据回波时长换算距离
@@ -229,6 +293,10 @@ class SmartCarController:
         return round(distance, 1)
 
     def _read_inputs(self) -> None:
+        if self._is_mock_source():
+            self._apply_mock_sensor_data()
+            return
+
         distance = self._read_distance()
         ir_left_blocked = GPIO.input(IR_LEFT) == GPIO.LOW
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
@@ -240,8 +308,28 @@ class SmartCarController:
             self.state.ir_right_blocked = ir_right_blocked
             self.state.gas_warning = gas_warning
 
+    def _apply_mock_sensor_data(self) -> None:
+        # Mock 数据保持小幅波动，便于前端联调，同时不要跳变得太夸张。
+        now = time.time()
+        distance = round(35 + 12 * random.uniform(-1.0, 1.0), 1)
+        temperature = round(25 + 3 * random.uniform(-1.0, 1.0), 1)
+        humidity = round(58 + 8 * random.uniform(-1.0, 1.0), 1)
+        left_blocked = int(now) % 9 == 0
+        right_blocked = int(now + 3) % 11 == 0
+        gas_warning = int(now) % 23 == 0
+
+        with self._lock:
+            self.state.distance_cm = max(distance, 8.0)
+            self.state.ir_left_blocked = left_blocked
+            self.state.ir_right_blocked = right_blocked
+            self.state.gas_warning = gas_warning
+            self.state.temperature_c = temperature
+            self.state.humidity_pct = humidity
+
     def _read_temperature_humidity(self) -> None:
         # DHT 读取频率不能太高，所以独立线程每隔几秒采样一次
+        if self._is_mock_source():
+            return
         if self._dht_sensor is None:
             return
 
@@ -265,6 +353,11 @@ class SmartCarController:
         else:
             self.stop()
 
+    def _update_control_state(self, payload: dict) -> None:
+        # 当前控制协议只保留方向和 PWM，方便树莓派端直接映射到电机控制。
+        with self._lock:
+            self.state.pwm = max(0, min(100, self._safe_int(payload.get("pwm")) or 0))
+
     def _apply_auto_logic(self) -> None:
         # 自动模式优先级：
         # 1. 气体报警直接停机并鸣笛
@@ -278,16 +371,16 @@ class SmartCarController:
 
         if gas_warning:
             self.stop()
-            self.buzzer_on()
+            self._apply_buzzer_state(auto_requested=True)
             return
 
-        self.buzzer_off()
+        self._apply_buzzer_state(auto_requested=False)
 
         if distance is not None and distance < SAFE_DISTANCE_CM:
             self.stop()
-            self.buzzer_on()
+            self._apply_buzzer_state(auto_requested=True)
             self._sleep_interruptible(0.15)
-            self.buzzer_off()
+            self._apply_buzzer_state(auto_requested=False)
             self.move_backward()
             self._sleep_interruptible(0.2)
             self.stop()
@@ -337,9 +430,8 @@ class SmartCarController:
 
             if gas_warning:
                 self.stop()
-                self.buzzer_on()
-            else:
-                self.buzzer_off()
+
+            self._apply_buzzer_state(auto_requested=gas_warning)
 
             if mode == "auto" and not gas_warning:
                 self._apply_auto_logic()
@@ -353,6 +445,7 @@ class SmartCarController:
 
     def _telemetry_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._update_mock_location()
             # 状态和定位分两类上报，App 侧更容易分别消费
             self._send_json(
                 {
@@ -370,11 +463,56 @@ class SmartCarController:
             )
             self._sleep_interruptible(TELEMETRY_INTERVAL)
 
+    def _update_mock_location(self) -> None:
+        if not self._is_mock_source():
+            return
+
+        # Mock 小车沿小范围矩形轨迹缓慢移动，方便地图页直观看到位置变化
+        now = time.time()
+        phase = int(now / TELEMETRY_INTERVAL) % 40
+        base_lat = 31.230416
+        base_lng = 121.473701
+        step = 0.00003
+
+        if phase < 10:
+            lat = base_lat
+            lng = base_lng + step * phase
+            heading = 90.0
+        elif phase < 20:
+            lat = base_lat + step * (phase - 10)
+            lng = base_lng + step * 10
+            heading = 0.0
+        elif phase < 30:
+            lat = base_lat + step * 10
+            lng = base_lng + step * (30 - phase)
+            heading = 270.0
+        else:
+            lat = base_lat + step * (40 - phase)
+            lng = base_lng
+            heading = 180.0
+
+        with self._lock:
+            self.state.location.update(
+                {
+                    "source": "MOCK",
+                    "valid": True,
+                    "latitude": round(lat, 6),
+                    "longitude": round(lng, 6),
+                    "altitude_m": 12.5,
+                    "speed_mps": 0.6,
+                    "heading_deg": heading,
+                    "satellites": 10,
+                }
+            )
+
     def _snapshot_telemetry(self) -> dict:
         with self._lock:
             return {
                 "mode": self.state.mode,
                 "motion": self.state.motion,
+                "pwm": self.state.pwm,
+                "buzzer_on": self.state.buzzer_on,
+                "sensor_data_source": self.state.sensor_data_source,
                 "distance_cm": self.state.distance_cm,
                 "ir_left_blocked": self.state.ir_left_blocked,
                 "ir_right_blocked": self.state.ir_right_blocked,
@@ -397,19 +535,95 @@ class SmartCarController:
         self.stop()
         logging.info("mode changed to %s", mode)
 
+    def _set_sensor_data_source(self, source: str) -> None:
+        normalized = source.strip().lower()
+        if normalized not in ("mock", "real"):
+            return
+
+        with self._lock:
+            self.state.sensor_data_source = normalized
+            if normalized == "mock":
+                self.state.location.update(
+                    {
+                        "source": "MOCK",
+                        "valid": True,
+                        "latitude": 31.230416,
+                        "longitude": 121.473701,
+                        "altitude_m": 12.5,
+                        "speed_mps": 0.0,
+                        "heading_deg": 90.0,
+                        "satellites": 10,
+                    }
+                )
+            else:
+                self.state.location.update(
+                    {
+                        "source": "ATK1218-BD",
+                        "valid": False,
+                        "latitude": None,
+                        "longitude": None,
+                        "altitude_m": None,
+                        "speed_mps": None,
+                        "heading_deg": None,
+                        "satellites": None,
+                    }
+                )
+
+        logging.info("sensor data source changed to %s", normalized)
+
+    def _set_buzzer(self, enabled: bool) -> None:
+        with self._lock:
+            self.state.buzzer_manual_override = True
+            self.state.buzzer_manual_state = enabled
+
+        self._apply_buzzer_state(auto_requested=False)
+        logging.info("buzzer changed to %s", enabled)
+
+    def _log_incoming_message(self, message: dict) -> None:
+        msg_type = str(message.get("type", "unknown"))
+        payload = message.get("data") or {}
+
+        # 联调阶段统一打印安卓端下发的数据，便于观察摇杆、模式和配置切换是否到位。
+        logging.info("android -> pi raw: %s", json.dumps(message, ensure_ascii=False))
+
+        if msg_type == "control":
+            logging.info(
+                "control action=%s pwm=%s",
+                payload.get("action", "stop"),
+                payload.get("pwm"),
+            )
+        elif msg_type == "buzzer":
+            logging.info("buzzer enabled=%s", payload.get("enabled", False))
+        elif msg_type == "mode":
+            logging.info("mode change requested: %s", payload.get("mode", "manual"))
+        elif msg_type == "config":
+            logging.info(
+                "config sensor_data_source=%s",
+                payload.get("sensor_data_source", "mock"),
+            )
+        elif msg_type == "heartbeat":
+            pass
+            # logging.info("heartbeat client=%s", payload.get("client", "unknown"))
+
     def _handle_message(self, message: dict) -> None:
         # 只处理三类核心消息：控制、模式、心跳
         msg_type = message.get("type")
         payload = message.get("data") or {}
+        self._log_incoming_message(message)
 
         if msg_type == "control":
             action = str(payload.get("action", "stop"))
+            self._update_control_state(payload)
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
             if self.state.mode == "manual" or action == "stop":
                 self._apply_manual_action(action)
+        elif msg_type == "buzzer":
+            self._set_buzzer(bool(payload.get("enabled", False)))
         elif msg_type == "mode":
             self._set_mode(str(payload.get("mode", "manual")))
+        elif msg_type == "config":
+            self._set_sensor_data_source(str(payload.get("sensor_data_source", "mock")))
         elif msg_type == "heartbeat":
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
@@ -550,6 +764,10 @@ class SmartCarController:
             return
 
         while not self._stop_event.is_set():
+            if self._is_mock_source():
+                self._sleep_interruptible(1.0)
+                continue
+
             handle = self._open_gps_port()
             if handle is None:
                 self._sleep_interruptible(2.0)

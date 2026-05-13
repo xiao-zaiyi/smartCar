@@ -5,17 +5,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
-import com.august.smartcar.network.SmartCarClient
 import com.august.smartcar.ui.SmartCarApp
 import com.august.smartcar.ui.theme.SmartCarTheme
 
 class MainActivity : ComponentActivity() {
-    private val smartCarClient = SmartCarClient()
-    
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -25,14 +21,9 @@ class MainActivity : ComponentActivity() {
                 Surface(
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    SmartCarApp(client = smartCarClient)
+                    SmartCarApp(client = SmartCarSession.client)
                 }
             }
         }
-    }
-
-    override fun onDestroy() {
-        smartCarClient.close()
-        super.onDestroy()
     }
 }

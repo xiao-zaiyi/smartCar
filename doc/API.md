@@ -86,7 +86,8 @@ rtsp://<raspberrypi-ip>:8554/stream
   "type": "control",
   "timestamp": 1710000000,
   "data": {
-    "action": "forward"
+    "action": "forward",
+    "pwm": 93
   }
 }
 ```
@@ -98,6 +99,10 @@ rtsp://<raspberrypi-ip>:8554/stream
 - `left`
 - `right`
 - `stop`
+
+附加字段说明：
+
+- `pwm`：当前速度值，范围 `0 ~ 100`
 
 ### 5.2 模式切换
 
@@ -116,23 +121,21 @@ rtsp://<raspberrypi-ip>:8554/stream
 - `manual`
 - `auto`
 
-### 5.3 速度设置
-
-第一版可选实现；如果暂时不做，可先忽略。
+### 5.3 蜂鸣器控制
 
 ```json
 {
-  "type": "speed",
+  "type": "buzzer",
   "timestamp": 1710000000,
   "data": {
-    "value": 60
+    "enabled": true
   }
 }
 ```
 
 字段说明：
 
-- `value`：范围 `0 - 100`
+- `enabled`：`true` 为开启蜂鸣器，`false` 为关闭蜂鸣器
 
 ### 5.4 心跳
 
@@ -146,6 +149,29 @@ rtsp://<raspberrypi-ip>:8554/stream
 }
 ```
 
+### 5.5 数据源配置
+
+```json
+{
+  "type": "config",
+  "timestamp": 1710000000,
+  "data": {
+    "sensor_data_source": "mock"
+  }
+}
+```
+
+`sensor_data_source` 可选值：
+
+- `mock`
+- `real`
+
+约定：
+
+- 第一版默认使用 `mock`
+- App 连接成功后会主动下发当前配置
+- 树莓派收到后立即切换数据来源
+
 ## 6. 小车 -> App
 
 ### 6.1 状态回传
@@ -157,6 +183,9 @@ rtsp://<raspberrypi-ip>:8554/stream
   "data": {
     "mode": "manual",
     "motion": "stop",
+    "pwm": 93,
+    "buzzer_on": false,
+    "sensor_data_source": "mock",
     "distance_cm": 34.6,
     "ir_left_blocked": false,
     "ir_right_blocked": false,
@@ -171,6 +200,9 @@ rtsp://<raspberrypi-ip>:8554/stream
 
 - `mode`：`manual` / `auto`
 - `motion`：当前运动状态
+- `pwm`：当前速度值，默认按 PWM 百分比理解
+- `buzzer_on`：蜂鸣器当前是否开启
+- `sensor_data_source`：当前传感器数据来源，`mock` / `real`
 - `distance_cm`：超声波距离
 - `ir_left_blocked`：左侧红外是否触发
 - `ir_right_blocked`：右侧红外是否触发

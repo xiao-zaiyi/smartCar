@@ -1,5 +1,7 @@
 package com.august.smartcar.network
 
+import com.august.smartcar.SmartCarSnapshotStore
+import com.august.smartcar.SmartCarApplication
 import com.august.smartcar.model.CarLocation
 import com.august.smartcar.model.CarTelemetry
 import com.august.smartcar.model.ConnectionStatus
@@ -77,7 +79,8 @@ class SmartCarClient {
         }
     }
 
-    fun sendControl(action: String) {
+    fun sendControl(data: JSONObject) {
+        val action = data.optString("action", "stop")
         if (_uiState.value.connectionStatus != ConnectionStatus.CONNECTED) {
             _uiState.update {
                 it.copy(
@@ -89,13 +92,12 @@ class SmartCarClient {
 
         _uiState.update {
             it.copy(
-                lastCommand = action,
-                recentLogs = prependLog(it.recentLogs, "发送动作: $action")
+                lastCommand = action
             )
         }
         sendMessage(
             type = "control",
-            data = JSONObject().put("action", action)
+            data = data
         )
     }
 
@@ -119,6 +121,44 @@ class SmartCarClient {
             type = "mode",
             data = JSONObject().put("mode", mode)
         )
+    }
+
+    fun sendBuzzer(enabled: Boolean) {
+        if (_uiState.value.connectionStatus != ConnectionStatus.CONNECTED) return
+
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(buzzerOn = enabled)
+            )
+        }
+
+        sendMessage(
+            type = "buzzer",
+            data = JSONObject().put("enabled", enabled)
+        )
+    }
+
+    fun updateSensorDataSource(source: String) {
+        val normalized = source.trim().lowercase()
+        if (normalized !in setOf("mock", "real")) return
+
+        _uiState.update {
+            it.copy(
+                telemetry = it.telemetry.copy(sensorDataSource = normalized),
+                recentLogs = prependLog(
+                    it.recentLogs,
+                    "数据源已切换为${if (normalized == "mock") "Mock" else "真实传感器"}"
+                )
+            )
+        }
+
+        if (_uiState.value.connectionStatus == ConnectionStatus.CONNECTED) {
+            sendMessage(
+                type = "config",
+                data = JSONObject()
+                    .put("sensor_data_source", normalized)
+            )
+        }
     }
 
     fun close() {
@@ -160,6 +200,12 @@ class SmartCarClient {
                     connectionMessage = "小车在线"
                 )
             }
+
+            sendMessage(
+                type = "config",
+                data = JSONObject()
+                    .put("sensor_data_source", _uiState.value.telemetry.sensorDataSource)
+            )
 
             heartbeatJob = scope.launch {
                 while (true) {
@@ -244,12 +290,18 @@ class SmartCarClient {
                         telemetry = CarTelemetry(
                             mode = data.optString("mode", it.telemetry.mode),
                             motion = data.optString("motion", it.telemetry.motion),
+                            pwm = data.optInt("pwm", it.telemetry.pwm),
+                            buzzerOn = data.optBoolean("buzzer_on", it.telemetry.buzzerOn),
                             distanceCm = data.optNumberOrNull("distance_cm")?.toFloat(),
                             irLeftBlocked = data.optBoolean("ir_left_blocked", false),
                             irRightBlocked = data.optBoolean("ir_right_blocked", false),
                             gasWarning = data.optBoolean("gas_warning", false),
                             temperatureC = data.optNumberOrNull("temperature_c")?.toFloat(),
-                            humidityPct = data.optNumberOrNull("humidity_pct")?.toFloat()
+                            humidityPct = data.optNumberOrNull("humidity_pct")?.toFloat(),
+                            sensorDataSource = data.optString(
+                                "sensor_data_source",
+                                it.telemetry.sensorDataSource
+                            )
                         ),
                         lastUpdatedAt = System.currentTimeMillis()
                     )
@@ -258,8 +310,7 @@ class SmartCarClient {
 
             "location" -> {
                 _uiState.update {
-                    it.copy(
-                        location = CarLocation(
+                    val location = CarLocation(
                             source = data.optString("source", "ATK1218-BD"),
                             valid = data.optBoolean("valid", false),
                             latitude = data.optNumberOrNull("latitude"),
@@ -268,7 +319,10 @@ class SmartCarClient {
                             speedMps = data.optNumberOrNull("speed_mps"),
                             headingDeg = data.optNumberOrNull("heading_deg"),
                             satellites = data.optIntOrNull("satellites")
-                        ),
+                        )
+                    SmartCarSnapshotStore.saveLocation(SmartCarApplication.instance, location)
+                    it.copy(
+                        location = location,
                         lastUpdatedAt = System.currentTimeMillis()
                     )
                 }

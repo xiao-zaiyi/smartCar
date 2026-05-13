@@ -10,12 +10,15 @@ enum class ConnectionStatus {
 data class CarTelemetry(
     val mode: String = "manual",
     val motion: String = "stop",
+    val pwm: Int = 0,
+    val buzzerOn: Boolean = false,
     val distanceCm: Float? = null,
     val irLeftBlocked: Boolean = false,
     val irRightBlocked: Boolean = false,
     val gasWarning: Boolean = false,
     val temperatureC: Float? = null,
-    val humidityPct: Float? = null
+    val humidityPct: Float? = null,
+    val sensorDataSource: String = "mock"
 )
 
 data class CarLocation(

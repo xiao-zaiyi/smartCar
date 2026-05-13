@@ -1,7 +1,7 @@
 package com.august.smartcar.ui
 
+import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -60,13 +63,17 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.august.smartcar.initAmapSdk
+import com.august.smartcar.MapActivity
 import com.august.smartcar.model.CarLocation
 import com.august.smartcar.model.CarTelemetry
 import com.august.smartcar.model.ConnectionStatus
 import com.august.smartcar.model.SmartCarUiState
 import com.august.smartcar.network.SmartCarClient
-import kotlin.math.PI
-import kotlin.math.atan2
+import com.august.smartcar.resolveAmapApiKey
+import com.august.smartcar.saveAmapApiKey
+import kotlinx.coroutines.delay
+import org.json.JSONObject
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -74,53 +81,95 @@ import kotlin.math.sqrt
 @Composable
 fun SmartCarApp(client: SmartCarClient) {
     val uiState by client.uiState.collectAsState()
+    val context = LocalContext.current
     var page by rememberSaveable { mutableIntStateOf(0) }
-    var carAddress by rememberSaveable { mutableStateOf("192.168.1.100:8001") }
+    var carAddress by rememberSaveable { mutableStateOf("192.168.31.210:8001") }
     var streamUrl by rememberSaveable {
-        mutableStateOf("rtmp://liteavapp.qcloud.com/live/liteavdemoplayerstreamid")
+        mutableStateOf("rtmp://liteavapp.qcloud.com/live/liteavdemoplayerstreamid2")
     }
+    var amapApiKey by rememberSaveable { mutableStateOf(resolveAmapApiKey(context)) }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF081019), Color(0xFF0E1722), Color(0xFF101926))
+                    listOf(Color(0xFF04090F), Color(0xFF0A1220), Color(0xFF121C2A))
                 )
             )
     ) {
-        Scaffold(containerColor = Color.Transparent) { paddingValues ->
+        Scaffold(
+            containerColor = Color.Transparent,
+            bottomBar = {
+                BottomTabBar(
+                    page = page,
+                    onChangePage = { page = it },
+                    onOpenMap = {
+                        context.startActivity(Intent(context, MapActivity::class.java))
+                    }
+                )
+            }
+        ) { paddingValues ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                TopBar(uiState)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    TopBar(
+                        uiState = uiState,
+                        page = page
+                    )
 
-                PageTabs(page = page, onChange = { page = it })
-
-                AnimatedContent(targetState = page, label = "page") { current ->
-                    if (current == 0) {
-                        StatusPage(
-                            uiState = uiState,
-                            carAddress = carAddress,
-                            streamUrl = streamUrl,
-                            onCarAddressChange = { carAddress = it },
-                            onStreamUrlChange = { streamUrl = it },
-                            onConnect = { client.connect(carAddress) },
-                            onSaveStreamUrl = { client.updateStreamUrl(streamUrl) },
-                            onDisconnect = client::disconnect
-                        )
-                    } else {
-                        ControlPage(
+                    when (page) {
+                        0 -> ControlPage(
                             uiState = uiState,
                             streamUrl = uiState.streamUrl.ifBlank { streamUrl },
                             onModeChange = client::sendMode,
-                            onCommand = client::sendControl
+                            onBuzzerChange = client::sendBuzzer,
+                            onCommand = { client.sendControl(it.toPayload()) },
+                            onConnect = { client.connect(carAddress) },
+                            onDisconnect = client::disconnect
                         )
+
+                        1 -> MonitorPage(
+                            uiState = uiState,
+                            onConnect = { client.connect(carAddress) },
+                            onDisconnect = client::disconnect
+                        )
+
+                        else -> Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                            color = Color(0xCC0F1824),
+                            border = BorderStroke(1.dp, Color(0x14FFFFFF))
+                        ) {
+                            SettingsPanel(
+                                uiState = uiState,
+                                carAddress = carAddress,
+                                streamUrl = streamUrl,
+                                amapApiKey = amapApiKey,
+                                onCarAddressChange = { carAddress = it },
+                                onStreamUrlChange = { streamUrl = it },
+                                onAmapApiKeyChange = { amapApiKey = it },
+                                onSensorDataSourceChange = client::updateSensorDataSource,
+                                onSaveStreamUrl = { client.updateStreamUrl(streamUrl) },
+                                onSaveAmapApiKey = {
+                                    saveAmapApiKey(context, amapApiKey)
+                                    initAmapSdk(context, amapApiKey)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -129,159 +178,204 @@ fun SmartCarApp(client: SmartCarClient) {
 }
 
 @Composable
-private fun TopBar(uiState: SmartCarUiState) {
+private fun TopBar(
+    uiState: SmartCarUiState,
+    page: Int
+) {
     val statusColor = when (uiState.connectionStatus) {
         ConnectionStatus.CONNECTED -> Color(0xFF34D399)
         ConnectionStatus.CONNECTING -> Color(0xFFFBBF24)
         ConnectionStatus.ERROR -> Color(0xFFFF7A7A)
         ConnectionStatus.DISCONNECTED -> Color(0xFF94A3B8)
     }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(statusColor, CircleShape)
+                )
+                Text(
+                    text = when (uiState.connectionStatus) {
+                        ConnectionStatus.CONNECTED -> "ONLINE"
+                        ConnectionStatus.CONNECTING -> "LINKING"
+                        ConnectionStatus.ERROR -> "FAULT"
+                        ConnectionStatus.DISCONNECTED -> "IDLE"
+                    },
+                    color = statusColor,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = when (page) {
+                        0 -> "操控"
+                        1 -> "监测"
+                        else -> "设置"
+                    },
+                    color = Color(0xDDEAF1FF),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
 
+        Text(
+            text = uiState.connectionMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color(0xB3EAF1FF)
+        )
+    }
+}
+
+@Composable
+private fun BottomTabBar(
+    page: Int,
+    onChangePage: (Int) -> Unit,
+    onOpenMap: () -> Unit
+) {
     Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF111A27),
-        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding(),
+        shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
+        color = Color(0xD9091119),
+        border = BorderStroke(1.dp, Color(0x10FFFFFF))
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "smartCar",
-                    style = MaterialTheme.typography.displaySmall,
-                    color = Color(0xFFFFF4D7)
-                )
-                Text(
-                    text = uiState.connectionMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF93A6B9)
-                )
-            }
-
-            StatusPill(
-                label = when (uiState.connectionStatus) {
-                    ConnectionStatus.CONNECTED -> "ONLINE"
-                    ConnectionStatus.CONNECTING -> "LINKING"
-                    ConnectionStatus.ERROR -> "FAULT"
-                    ConnectionStatus.DISCONNECTED -> "IDLE"
-                },
-                accent = statusColor
+            TabChip(
+                title = "操控",
+                selected = page == 0,
+                onClick = { onChangePage(0) },
+                modifier = Modifier.weight(1f)
+            )
+            TabChip(
+                title = "监测",
+                selected = page == 1,
+                onClick = { onChangePage(1) },
+                modifier = Modifier.weight(1f)
+            )
+            TabChip(
+                title = "设置",
+                selected = page == 2,
+                onClick = { onChangePage(2) },
+                modifier = Modifier.weight(1f)
+            )
+            TabChip(
+                title = "地图",
+                selected = false,
+                onClick = onOpenMap,
+                modifier = Modifier.weight(1f)
             )
         }
     }
 }
 
 @Composable
-private fun PageTabs(page: Int, onChange: (Int) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        TabChip(
-            title = "状态",
-            selected = page == 0,
-            onClick = { onChange(0) },
-            modifier = Modifier.weight(1f)
-        )
-        TabChip(
-            title = "操作",
-            selected = page == 1,
-            onClick = { onChange(1) },
-            modifier = Modifier.weight(1f)
-        )
-    }
-}
-
-@Composable
-private fun StatusPage(
+private fun SettingsPanel(
     uiState: SmartCarUiState,
     carAddress: String,
     streamUrl: String,
+    amapApiKey: String,
     onCarAddressChange: (String) -> Unit,
     onStreamUrlChange: (String) -> Unit,
-    onConnect: () -> Unit,
+    onAmapApiKeyChange: (String) -> Unit,
+    onSensorDataSourceChange: (String) -> Unit,
     onSaveStreamUrl: () -> Unit,
-    onDisconnect: () -> Unit
+    onSaveAmapApiKey: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF111A27),
-            border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "小车连接",
-                    color = Color(0xFFFFF4D7),
-                    style = MaterialTheme.typography.titleMedium
+            Text(
+                text = "设置",
+                color = Color(0xFFFFF4D7),
+                style = MaterialTheme.typography.titleLarge
+            )
+            StatusPill(
+                label = if (uiState.telemetry.sensorDataSource == "real") "REAL" else "MOCK",
+                accent = if (uiState.telemetry.sensorDataSource == "real") Color(0xFF64D2FF) else Color(
+                    0xFFF0B84B
                 )
-                CompactInput(
-                    value = carAddress,
-                    label = "小车地址",
-                    onValueChange = onCarAddressChange,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    ActionButton(
-                        text = "连接",
-                        accent = Color(0xFFF0B84B),
-                        onClick = onConnect,
-                        modifier = Modifier.weight(1f)
-                    )
-                    ActionButton(
-                        text = "断开",
-                        accent = Color(0xFF64D2FF),
-                        onClick = onDisconnect,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+            )
         }
 
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF111A27),
-            border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            CompactInput(
+                value = carAddress,
+                label = "小车地址",
+                onValueChange = onCarAddressChange,
+                modifier = Modifier.fillMaxWidth()
+            )
+            CompactInput(
+                value = streamUrl,
+                label = "视频地址",
+                onValueChange = onStreamUrlChange,
+                modifier = Modifier.fillMaxWidth()
+            )
+            CompactInput(
+                value = amapApiKey,
+                label = "高德 Key",
+                onValueChange = onAmapApiKeyChange,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "视频流",
-                    color = Color(0xFFFFF4D7),
-                    style = MaterialTheme.typography.titleMedium
+                ToggleChip(
+                    text = "Mock",
+                    active = uiState.telemetry.sensorDataSource == "mock",
+                    onClick = { onSensorDataSourceChange("mock") },
+                    modifier = Modifier.weight(1f)
                 )
-                CompactInput(
-                    value = streamUrl,
-                    label = "视频地址",
-                    onValueChange = onStreamUrlChange,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                ActionButton(
-                    text = "保存并应用",
-                    accent = Color(0xFF64D2FF),
-                    onClick = onSaveStreamUrl,
-                    modifier = Modifier.fillMaxWidth()
+                ToggleChip(
+                    text = "真实传感器",
+                    active = uiState.telemetry.sensorDataSource == "real",
+                    onClick = { onSensorDataSourceChange("real") },
+                    modifier = Modifier.weight(1f)
                 )
             }
+            ActionButton(
+                text = "保存视频地址",
+                accent = Color(0xFFF0B84B),
+                onClick = onSaveStreamUrl,
+                modifier = Modifier.fillMaxWidth()
+            )
+            ActionButton(
+                text = "保存高德 Key",
+                accent = Color(0xFF64D2FF),
+                onClick = onSaveAmapApiKey,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
-
-        MetricGrid(telemetry = uiState.telemetry)
-        LocationCard(
-            location = uiState.location,
-            modifier = Modifier.fillMaxWidth()
-        )
     }
 }
 
@@ -290,39 +384,31 @@ private fun ControlPage(
     uiState: SmartCarUiState,
     streamUrl: String,
     onModeChange: (String) -> Unit,
-    onCommand: (String) -> Unit
+    onBuzzerChange: (Boolean) -> Unit,
+    onCommand: (ControlCommand) -> Unit,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    Column(
+        modifier = Modifier.padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        QuickStatusPanel(
+            uiState = uiState,
+            onConnect = onConnect,
+            onDisconnect = onDisconnect
+        )
+
         StreamPlayerCard(
             streamUrl = streamUrl,
             modifier = Modifier.fillMaxWidth()
         )
 
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF111A27),
-            border = BorderStroke(1.dp, Color(0x1AFFFFFF))
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                ToggleChip(
-                    text = "手动",
-                    active = uiState.telemetry.mode == "manual",
-                    onClick = { onModeChange("manual") },
-                    modifier = Modifier.weight(1f)
-                )
-                ToggleChip(
-                    text = "自动",
-                    active = uiState.telemetry.mode == "auto",
-                    onClick = { onModeChange("auto") },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
+        ControlToolbar(
+            uiState = uiState,
+            onModeChange = onModeChange,
+            onBuzzerChange = onBuzzerChange
+        )
 
         JoystickPad(onCommand = onCommand)
 
@@ -333,7 +419,7 @@ private fun ControlPage(
             ActionButton(
                 text = "STOP",
                 accent = Color(0xFFFF7A7A),
-                onClick = { onCommand("stop") },
+                onClick = { onCommand(ControlCommand(action = "stop")) },
                 modifier = Modifier.weight(1f)
             )
             Surface(
@@ -352,7 +438,7 @@ private fun ControlPage(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        uiState.lastCommand,
+                        "${uiState.lastCommand} / PWM ${uiState.telemetry.pwm}",
                         color = Color(0xFFFFF4D7),
                         style = MaterialTheme.typography.titleMedium
                     )
@@ -363,7 +449,239 @@ private fun ControlPage(
 }
 
 @Composable
+private fun MonitorPage(
+    uiState: SmartCarUiState,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    Column(
+        modifier = Modifier.padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        QuickStatusPanel(
+            uiState = uiState,
+            onConnect = onConnect,
+            onDisconnect = onDisconnect
+        )
+
+        SafetyPanel(
+            uiState = uiState,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        MetricGrid(telemetry = uiState.telemetry)
+
+        LocationCard(
+            location = uiState.location,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun ControlToolbar(
+    uiState: SmartCarUiState,
+    onModeChange: (String) -> Unit,
+    onBuzzerChange: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xFF111A27),
+        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "驾驶模式",
+                    color = Color(0xFF93A6B9),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TinyToggleChip(
+                        text = "手动",
+                        active = uiState.telemetry.mode == "manual",
+                        onClick = { onModeChange("manual") }
+                    )
+                    TinyToggleChip(
+                        text = "自动",
+                        active = uiState.telemetry.mode == "auto",
+                        onClick = { onModeChange("auto") }
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "蜂鸣器",
+                    color = Color(0xFF93A6B9),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TinyToggleChip(
+                        text = "关",
+                        active = !uiState.telemetry.buzzerOn,
+                        onClick = { onBuzzerChange(false) }
+                    )
+                    TinyToggleChip(
+                        text = "开",
+                        active = uiState.telemetry.buzzerOn,
+                        onClick = { onBuzzerChange(true) }
+                    )
+                }
+            }
+
+            if (uiState.telemetry.buzzerOn) {
+                Text(
+                    text = "蜂鸣器当前保持开启，除非你手动关闭。",
+                    color = Color(0xFFF0B84B),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickStatusPanel(
+    uiState: SmartCarUiState,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xFF111A27),
+        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "主控台",
+                    color = Color(0xFFFFF4D7),
+                    style = MaterialTheme.typography.titleLarge
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MiniActionChip(text = "连接", onClick = onConnect)
+                    MiniActionChip(text = "断开", onClick = onDisconnect)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CompactMetric(
+                    title = "距离",
+                    value = uiState.telemetry.distanceCm?.let { "${it}cm" } ?: "--",
+                    modifier = Modifier.weight(1f)
+                )
+                CompactMetric(
+                    title = "动作",
+                    value = uiState.telemetry.motion,
+                    modifier = Modifier.weight(1f)
+                )
+                CompactMetric(
+                    title = "PWM",
+                    value = uiState.telemetry.pwm.toString(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafetyPanel(
+    uiState: SmartCarUiState,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xFF111A27),
+        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "安全状态",
+                color = Color(0xFFFFF4D7),
+                style = MaterialTheme.typography.titleMedium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SafetyChip(
+                    title = "气体",
+                    active = uiState.telemetry.gasWarning,
+                    activeText = "告警",
+                    idleText = "正常",
+                    modifier = Modifier.weight(1f)
+                )
+                SafetyChip(
+                    title = "蜂鸣器",
+                    active = uiState.telemetry.buzzerOn,
+                    activeText = "开启",
+                    idleText = "静音",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SafetyChip(
+                    title = "左红外",
+                    active = uiState.telemetry.irLeftBlocked,
+                    activeText = "遮挡",
+                    idleText = "通畅",
+                    modifier = Modifier.weight(1f)
+                )
+                SafetyChip(
+                    title = "右红外",
+                    active = uiState.telemetry.irRightBlocked,
+                    activeText = "遮挡",
+                    idleText = "通畅",
+                    modifier = Modifier.weight(1f)
+                )
+                SafetyChip(
+                    title = "定位",
+                    active = uiState.location.valid,
+                    activeText = "有效",
+                    idleText = "无效",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
+
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(24.dp),
@@ -374,18 +692,39 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "实时画面",
-                color = Color(0xFFFFF4D7),
-                style = MaterialTheme.typography.titleMedium
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "实时画面",
+                    color = Color(0xFFFFF4D7),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                MiniActionChip(
+                    text = if (expanded) "收起" else "展开",
+                    onClick = { expanded = !expanded }
+                )
+            }
+
+            if (!expanded) {
+                CompactMetric(
+                    title = "视频流",
+                    value = if (streamUrl.isBlank()) "未配置" else "已配置",
+                    modifier = Modifier.fillMaxWidth()
+                )
+                return@Column
+            }
 
             if (streamUrl.isBlank()) {
-                EmptyVideoCard(text = "请先在状态页保存视频地址")
+                EmptyVideoCard(text = "请先在设置里保存视频地址")
             } else {
                 val context = LocalContext.current
                 var playerState by remember(streamUrl) { mutableIntStateOf(Player.STATE_IDLE) }
                 var playerError by remember(streamUrl) { mutableStateOf<String?>(null) }
+                var isPlaying by remember(streamUrl) { mutableStateOf(true) }
+                var playbackStopped by remember(streamUrl) { mutableStateOf(false) }
                 val rtspPlayer = remember(streamUrl) {
                     ExoPlayer.Builder(context).build().apply {
                         playWhenReady = true
@@ -404,6 +743,10 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                             playerState = state
                         }
 
+                        override fun onIsPlayingChanged(playing: Boolean) {
+                            isPlaying = playing
+                        }
+
                         override fun onPlayerError(error: PlaybackException) {
                             playerError = error.message ?: "播放失败"
                         }
@@ -414,6 +757,40 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                         rtspPlayer.removeListener(listener)
                         rtspPlayer.release()
                     }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TinyToggleChip(
+                        text = if (isPlaying) "暂停" else "播放",
+                        active = isPlaying,
+                        onClick = {
+                            if (isPlaying) {
+                                rtspPlayer.pause()
+                            } else {
+                                if (playbackStopped || playerState == Player.STATE_IDLE) {
+                                    rtspPlayer.prepare()
+                                    playbackStopped = false
+                                }
+                                playerError = null
+                                rtspPlayer.play()
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TinyToggleChip(
+                        text = "停止",
+                        active = playbackStopped,
+                        onClick = {
+                            rtspPlayer.pause()
+                            rtspPlayer.seekTo(0)
+                            playbackStopped = true
+                            isPlaying = false
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
 
                 Box {
@@ -442,7 +819,7 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                     if (overlayText != null) {
                         Box(
                             modifier = Modifier
-                                .matchParentSize()
+                                .fillMaxSize()
                                 .background(Color(0x66000000)),
                             contentAlignment = Alignment.Center
                         ) {
@@ -477,10 +854,23 @@ private fun EmptyVideoCard(text: String) {
 }
 
 @Composable
-private fun JoystickPad(onCommand: (String) -> Unit) {
+private fun JoystickPad(onCommand: (ControlCommand) -> Unit) {
     var padDiameter by remember { mutableFloatStateOf(0f) }
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
+    var pendingCommand by remember { mutableStateOf(ControlCommand(action = "stop")) }
     val radius = if (padDiameter <= 0f) 0f else padDiameter * 0.30f
+
+    LaunchedEffect(Unit) {
+        var lastSent = ControlCommand(action = "idle")
+        while (true) {
+            delay(40)
+            val next = pendingCommand.quantized()
+            if (next != lastSent) {
+                onCommand(next)
+                lastSent = next
+            }
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(30.dp),
@@ -497,16 +887,17 @@ private fun JoystickPad(onCommand: (String) -> Unit) {
                     detectDragGestures(
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            knobOffset = clampJoystick(knobOffset + dragAmount, radius)
-                            dispatchJoystick(knobOffset, radius, onCommand)
+                            val nextOffset = clampJoystick(knobOffset + dragAmount, radius)
+                            knobOffset = nextOffset
+                            pendingCommand = buildJoystickCommand(nextOffset, radius)
                         },
                         onDragEnd = {
                             knobOffset = Offset.Zero
-                            onCommand("stop")
+                            pendingCommand = ControlCommand(action = "stop")
                         },
                         onDragCancel = {
                             knobOffset = Offset.Zero
-                            onCommand("stop")
+                            pendingCommand = ControlCommand(action = "stop")
                         }
                     )
                 },
@@ -556,22 +947,30 @@ private fun JoystickPad(onCommand: (String) -> Unit) {
     }
 }
 
-private fun dispatchJoystick(offset: Offset, radius: Float, onCommand: (String) -> Unit) {
-    if (radius <= 0f) return
+private fun buildJoystickCommand(offset: Offset, radius: Float): ControlCommand {
+    if (radius <= 0f) return ControlCommand(action = "stop")
     val distance = sqrt(offset.x * offset.x + offset.y * offset.y)
     if (distance < radius * 0.18f) {
-        onCommand("stop")
-        return
+        return ControlCommand(action = "stop")
     }
 
-    val angle = atan2(-offset.y, offset.x) * 180f / PI.toFloat()
-    val normalized = (angle + 360f) % 360f
-    when {
-        normalized in 45f..135f -> onCommand("forward")
-        normalized in 135f..225f -> onCommand("left")
-        normalized in 225f..315f -> onCommand("backward")
-        else -> onCommand("right")
+    val normalizedX = (offset.x / radius).coerceIn(-1f, 1f)
+    val normalizedY = (-offset.y / radius).coerceIn(-1f, 1f)
+    val action = when {
+        normalizedY >= 0.35f && kotlin.math.abs(normalizedY) >= kotlin.math.abs(normalizedX) -> "forward"
+        normalizedY <= -0.35f && kotlin.math.abs(normalizedY) >= kotlin.math.abs(normalizedX) -> "backward"
+        normalizedX <= -0.35f -> "left"
+        normalizedX >= 0.35f -> "right"
+        else -> "stop"
     }
+
+    val strength = (distance / radius).coerceIn(0f, 1f)
+    val pwm = (strength * 100f).roundToInt().coerceIn(0, 100)
+
+    return ControlCommand(
+        action = action,
+        pwm = pwm
+    )
 }
 
 private fun clampJoystick(offset: Offset, radius: Float): Offset {
@@ -670,7 +1069,7 @@ private fun MetricCard(item: MetricCardData, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ActionButton(
+internal fun ActionButton(
     text: String,
     accent: Color,
     onClick: () -> Unit,
@@ -769,6 +1168,130 @@ private fun ToggleChip(
 }
 
 @Composable
+private fun MiniActionChip(
+    text: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.clickable { onClick() },
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF162233),
+        border = BorderStroke(1.dp, Color(0x1AFFFFFF))
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            color = Color(0xFFFFF4D7),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun TinyToggleChip(
+    text: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.clickable { onClick() },
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) Color(0xFFF0B84B) else Color(0xFF162233),
+        border = BorderStroke(1.dp, if (active) Color(0xFFF0B84B) else Color(0x1AFFFFFF))
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                color = if (active) Color(0xFF111111) else Color(0xFFFFF4D7),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactMetric(
+    title: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF162233),
+        border = BorderStroke(1.dp, Color(0x12FFFFFF))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = title,
+                color = Color(0xFF7E93A8),
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                text = value,
+                color = Color(0xFFFFF4D7),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun SafetyChip(
+    title: String,
+    active: Boolean,
+    activeText: String,
+    idleText: String,
+    modifier: Modifier = Modifier
+) {
+    val accent = if (active) Color(0xFFFF7A7A) else Color(0xFF8BFFB0)
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF162233),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f))
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(accent, CircleShape)
+                )
+                Text(
+                    text = title,
+                    color = Color(0xFF93A6B9),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Text(
+                text = if (active) activeText else idleText,
+                color = Color(0xFFFFF4D7),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
 private fun StatusPill(label: String, accent: Color) {
     Surface(
         shape = RoundedCornerShape(100),
@@ -803,3 +1326,20 @@ private data class MetricCardData(
     val value: String,
     val accent: Color
 )
+
+private data class ControlCommand(
+    val action: String,
+    val pwm: Int? = null
+)
+
+private fun ControlCommand.quantized(): ControlCommand {
+    return copy(
+        pwm = pwm?.coerceIn(0, 100)
+    )
+}
+
+private fun ControlCommand.toPayload(): JSONObject {
+    val payload = JSONObject().put("action", action)
+    pwm?.let { payload.put("pwm", it) }
+    return payload
+}
