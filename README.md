@@ -6,6 +6,7 @@
 
 - [产品需求文档 PRD](./doc/PRD.md)
 - [通信协议文档 API](./doc/API.md)
+- [论文基础说明 THESIS](./doc/THESIS_SYSTEM_OVERVIEW.md)
 
 ## 项目结构
 

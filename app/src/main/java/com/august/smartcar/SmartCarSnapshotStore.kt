@@ -1,12 +1,14 @@
 package com.august.smartcar
 
 import android.content.Context
+import android.content.Intent
 import com.august.smartcar.model.CarLocation
 import org.json.JSONObject
 import java.io.File
 
 object SmartCarSnapshotStore {
     private const val SNAPSHOT_FILE = "smartcar_location_snapshot.json"
+    const val ACTION_LOCATION_UPDATED = "com.august.smartcar.LOCATION_UPDATED"
 
     fun saveLocation(context: Context, location: CarLocation) {
         val file = snapshotFile(context)
@@ -23,6 +25,21 @@ object SmartCarSnapshotStore {
         runCatching {
             file.parentFile?.mkdirs()
             file.writeText(payload.toString(), Charsets.UTF_8)
+        }
+
+        runCatching {
+            context.sendBroadcast(
+                Intent(ACTION_LOCATION_UPDATED)
+                    .setPackage(context.packageName)
+                    .putExtra("source", location.source)
+                    .putExtra("valid", location.valid)
+                    .putExtra("latitude", location.latitude)
+                    .putExtra("longitude", location.longitude)
+                    .putExtra("altitude_m", location.altitudeM)
+                    .putExtra("speed_mps", location.speedMps)
+                    .putExtra("heading_deg", location.headingDeg)
+                    .putExtra("satellites", location.satellites ?: -1)
+            )
         }
     }
 
@@ -45,6 +62,19 @@ object SmartCarSnapshotStore {
 
     private fun snapshotFile(context: Context): File {
         return File(context.noBackupFilesDir, SNAPSHOT_FILE)
+    }
+
+    fun loadLocationFromIntent(intent: Intent): CarLocation {
+        return CarLocation(
+            source = intent.getStringExtra("source").orEmpty().ifBlank { "ATK1218-BD" },
+            valid = intent.getBooleanExtra("valid", false),
+            latitude = intent.getDoubleExtra("latitude", Double.NaN).takeUnless { it.isNaN() },
+            longitude = intent.getDoubleExtra("longitude", Double.NaN).takeUnless { it.isNaN() },
+            altitudeM = intent.getDoubleExtra("altitude_m", Double.NaN).takeUnless { it.isNaN() },
+            speedMps = intent.getDoubleExtra("speed_mps", Double.NaN).takeUnless { it.isNaN() },
+            headingDeg = intent.getDoubleExtra("heading_deg", Double.NaN).takeUnless { it.isNaN() },
+            satellites = intent.getIntExtra("satellites", -1).takeIf { it >= 0 }
+        )
     }
 }
 

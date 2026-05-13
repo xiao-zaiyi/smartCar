@@ -780,17 +780,6 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                         },
                         modifier = Modifier.weight(1f)
                     )
-                    TinyToggleChip(
-                        text = "停止",
-                        active = playbackStopped,
-                        onClick = {
-                            rtspPlayer.pause()
-                            rtspPlayer.seekTo(0)
-                            playbackStopped = true
-                            isPlaying = false
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
                 }
 
                 Box {
