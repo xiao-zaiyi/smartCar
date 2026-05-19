@@ -52,10 +52,8 @@ try:
 except ImportError:
     serial = None
 
-try:
-    import Adafruit_DHT
-except ImportError:
-    Adafruit_DHT = None
+import adafruit_dht
+from board import D4
 
 
 logging.basicConfig(
@@ -79,8 +77,7 @@ GPS_PORTS = (
     "/dev/ttyUSB0",
 )
 DHT_PIN = 4
-DHT_SENSOR_TYPE = os.environ.get("DHT_SENSOR_TYPE", "DHT11").upper()
-DHT_INTERVAL = 2.0
+DHT_INTERVAL = 4.0
 
 
 # 电机驱动
@@ -137,12 +134,7 @@ class SmartCarController:
         self._setup_gpio()
 
     def _resolve_dht_sensor(self):
-        # 通过环境变量切换 DHT11 / DHT22，默认按 DHT11 处理
-        if Adafruit_DHT is None:
-            return None
-        if DHT_SENSOR_TYPE == "DHT11":
-            return Adafruit_DHT.DHT11
-        return Adafruit_DHT.DHT22
+        return adafruit_dht.DHT11(D4, use_pulseio=True)
 
     def _setup_gpio(self) -> None:
         # GPIO 统一使用 BCM 编码，避免和物理针脚混淆
@@ -164,9 +156,9 @@ class SmartCarController:
         if not GPIO_AVAILABLE:
             logging.warning("RPi.GPIO not installed, running in development-safe mode")
         if self._dht_sensor is None:
-            logging.warning("DHT sensor disabled: Adafruit_DHT not installed")
+            logging.warning("DHT sensor disabled: no supported DHT library installed")
         else:
-            logging.info("DHT sensor enabled on GPIO %s (%s)", DHT_PIN, DHT_SENSOR_TYPE)
+            logging.info("DHT sensor enabled on GPIO %s (DHT11)", DHT_PIN)
 
         threads = [
             threading.Thread(target=self._control_server_loop, daemon=True),
@@ -194,6 +186,11 @@ class SmartCarController:
         self.stop()
         self._close_client()
         self._close_gps()
+        if self._dht_sensor is not None:
+            try:
+                self._dht_sensor.exit()
+            except Exception:
+                pass
         GPIO.cleanup()
         logging.info("GPIO cleaned up")
 
@@ -308,13 +305,28 @@ class SmartCarController:
         if self._dht_sensor is None:
             return
 
-        humidity, temperature = Adafruit_DHT.read_retry(self._dht_sensor, DHT_PIN)
-        if humidity is None or temperature is None:
+        humidity = None
+        temperature = None
+        try:
+            temperature = self._dht_sensor.temperature
+            humidity = self._dht_sensor.humidity
+        except RuntimeError as exc:
+            self._log_dht_failure(str(exc))
             return
-
+        except Exception as exc:
+            self._log_dht_failure(str(exc))
+            return
+        if humidity is None or temperature is None:
+            self._log_dht_failure("temperature or humidity is None")
+            return
+        temperature = float(temperature) - 4
+        logging.info("DHT 温度=%.1f°C 湿度=%.1f%%", float(temperature), float(humidity))
         with self._lock:
             self.state.temperature_c = round(float(temperature), 1)
             self.state.humidity_pct = round(float(humidity), 1)
+
+    def _log_dht_failure(self, reason: str) -> None:
+        logging.warning("DHT read failed: %s", reason)
 
     def _apply_manual_action(self, action: str) -> None:
         if action == "forward":
@@ -668,19 +680,15 @@ class SmartCarController:
                     raw_bytes = handle.readline()
                     raw = raw_bytes.decode("ascii", errors="ignore").strip()
                     if not raw:
-                        if raw_bytes:
-                            logging.info("gps bytes: %s", raw_bytes.hex(" "))
                         continue
                     if not raw.startswith("$"):
-                        logging.info("gps bytes: %s", raw_bytes.hex(" "))
                         continue
 
                     location = self._parse_nmea(raw)
                     if location is None:
-                        logging.info("gps raw: %s", raw)
                         continue
-
-                    logging.info("gps %s", self._format_location_log(location))
+                    # 日志
+                    # logging.info("gps %s", self._format_location_log(location))
                     with self._lock:
                         self.state.location.update(location)
             except Exception as exc:
