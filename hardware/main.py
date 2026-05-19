@@ -68,6 +68,8 @@ TELEMETRY_INTERVAL = 0.5
 SENSOR_INTERVAL = 0.1
 HEARTBEAT_TIMEOUT = 3.0
 SAFE_DISTANCE_CM = 20.0
+BUZZER_ON_DURATION = 0.15
+BUZZER_OFF_DURATION = 0.35
 GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "38400"))
 GPS_PORTS = (
     os.environ.get("GPS_PORT", "").strip(),
@@ -130,6 +132,8 @@ class SmartCarController:
         self._gps_lock = threading.Lock()
         self._gps_handle = None
         self._dht_sensor = self._resolve_dht_sensor()
+        self._buzzer_pattern_on = False
+        self._buzzer_pattern_switched_at = time.monotonic()
 
         self._setup_gpio()
 
@@ -141,9 +145,12 @@ class SmartCarController:
         GPIO.setwarnings(False)
         GPIO.setmode(GPIO.BCM)
 
-        for pin in (IN1, IN2, IN3, IN4, TRIG, BUZZER):
+        for pin in (IN1, IN2, IN3, IN4, TRIG):
             GPIO.setup(pin, GPIO.OUT)
             GPIO.output(pin, GPIO.LOW)
+
+        GPIO.setup(BUZZER, GPIO.OUT)
+        GPIO.output(BUZZER, GPIO.HIGH)
 
         GPIO.setup(ECHO, GPIO.IN)
         GPIO.setup(IR_LEFT, GPIO.IN, pull_up_down=GPIO.PUD_UP)
@@ -241,28 +248,56 @@ class SmartCarController:
             self.state.motion = "stop"
 
     def buzzer_on(self) -> None:
-        GPIO.output(BUZZER, GPIO.HIGH)
+        GPIO.output(BUZZER, GPIO.LOW)
         with self._lock:
             self.state.buzzer_on = True
 
     def buzzer_off(self) -> None:
-        GPIO.output(BUZZER, GPIO.LOW)
+        GPIO.output(BUZZER, GPIO.HIGH)
         with self._lock:
             self.state.buzzer_on = False
 
     def _apply_buzzer_state(self, auto_requested: bool) -> None:
         # 蜂鸣器支持两种来源：
-        # 1. App 手动开关，优先级最高，用户切换后保持不变
-        # 2. 自动安全策略，在未手动接管时根据传感器状态决定
+        # 1. 自动安全策略，优先级最高，遇到紧急情况必须报警
+        # 2. App 手动开关，只有在无紧急情况时才生效
         with self._lock:
             manual_override = self.state.buzzer_manual_override
             manual_state = self.state.buzzer_manual_state
 
-        target_enabled = manual_state if manual_override else auto_requested
-        if target_enabled:
+        if auto_requested:
+            now = time.monotonic()
+            interval = BUZZER_ON_DURATION if self._buzzer_pattern_on else BUZZER_OFF_DURATION
+            if now - self._buzzer_pattern_switched_at >= interval:
+                self._buzzer_pattern_on = not self._buzzer_pattern_on
+                self._buzzer_pattern_switched_at = now
+
+            if self._buzzer_pattern_on:
+                self.buzzer_on()
+            else:
+                self.buzzer_off()
+            return
+
+        if not manual_override:
+            self.buzzer_off()
+            self._buzzer_pattern_on = False
+            self._buzzer_pattern_switched_at = time.monotonic()
+            return
+
+        if manual_state:
             self.buzzer_on()
         else:
             self.buzzer_off()
+        self._buzzer_pattern_on = manual_state
+        self._buzzer_pattern_switched_at = time.monotonic()
+
+    @staticmethod
+    def _is_emergency_condition(distance: Optional[float], gas_warning: bool) -> bool:
+        if gas_warning:
+            return True
+        if distance is not None and distance < SAFE_DISTANCE_CM:
+            return True
+        return False
 
     def _read_distance(self) -> Optional[float]:
         # HC-SR04 通过拉高 TRIG 触发一次测距，再根据回波时长换算距离
@@ -294,7 +329,7 @@ class SmartCarController:
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
         gas_warning = GPIO.input(MQ_SENSOR) == GPIO.LOW
 
-        logging.info("超声波距离=%s cm", distance if distance is not None else "--")
+        # logging.info("超声波距离=%s cm", distance if distance is not None else "--")
         # logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
 
         with self._lock:
@@ -406,8 +441,11 @@ class SmartCarController:
 
             with self._lock:
                 mode = self.state.mode
+                distance = self.state.distance_cm
                 gas_warning = self.state.gas_warning
                 last_heartbeat = self.state.last_heartbeat
+
+            emergency_active = self._is_emergency_condition(distance, gas_warning)
 
             if last_heartbeat and time.monotonic() - last_heartbeat > HEARTBEAT_TIMEOUT:
                 # 超过心跳超时时间，认为上位机已掉线，必须停车
@@ -415,13 +453,14 @@ class SmartCarController:
                 self.stop()
                 with self._lock:
                     self.state.mode = "manual"
+                self._apply_buzzer_state(auto_requested=True)
                 self._sleep_interruptible(0.05)
                 continue
 
             if gas_warning:
                 self.stop()
 
-            self._apply_buzzer_state(auto_requested=gas_warning)
+            self._apply_buzzer_state(auto_requested=emergency_active)
 
             if mode == "auto" and not gas_warning:
                 self._apply_auto_logic()
