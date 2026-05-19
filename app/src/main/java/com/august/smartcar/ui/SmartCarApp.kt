@@ -62,6 +62,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.ui.PlayerView
 import com.august.smartcar.initAmapSdk
 import com.august.smartcar.MapActivity
@@ -83,9 +84,9 @@ fun SmartCarApp(client: SmartCarClient) {
     val uiState by client.uiState.collectAsState()
     val context = LocalContext.current
     var page by rememberSaveable { mutableIntStateOf(0) }
-    var carAddress by rememberSaveable { mutableStateOf("192.168.31.210:8001") }
+    var carAddress by rememberSaveable { mutableStateOf("192.168.31.153:8001") }
     var streamUrl by rememberSaveable {
-        mutableStateOf("rtmp://liteavapp.qcloud.com/live/liteavdemoplayerstreamid2")
+        mutableStateOf("rtsp://192.168.31.153:8554/stream")
     }
     var amapApiKey by rememberSaveable { mutableStateOf(resolveAmapApiKey(context)) }
 
@@ -162,7 +163,6 @@ fun SmartCarApp(client: SmartCarClient) {
                                 onCarAddressChange = { carAddress = it },
                                 onStreamUrlChange = { streamUrl = it },
                                 onAmapApiKeyChange = { amapApiKey = it },
-                                onSensorDataSourceChange = client::updateSensorDataSource,
                                 onSaveStreamUrl = { client.updateStreamUrl(streamUrl) },
                                 onSaveAmapApiKey = {
                                     saveAmapApiKey(context, amapApiKey)
@@ -296,7 +296,6 @@ private fun SettingsPanel(
     onCarAddressChange: (String) -> Unit,
     onStreamUrlChange: (String) -> Unit,
     onAmapApiKeyChange: (String) -> Unit,
-    onSensorDataSourceChange: (String) -> Unit,
     onSaveStreamUrl: () -> Unit,
     onSaveAmapApiKey: () -> Unit
 ) {
@@ -312,12 +311,6 @@ private fun SettingsPanel(
                 text = "设置",
                 color = Color(0xFFFFF4D7),
                 style = MaterialTheme.typography.titleLarge
-            )
-            StatusPill(
-                label = if (uiState.telemetry.sensorDataSource == "real") "REAL" else "MOCK",
-                accent = if (uiState.telemetry.sensorDataSource == "real") Color(0xFF64D2FF) else Color(
-                    0xFFF0B84B
-                )
             )
         }
 
@@ -346,23 +339,6 @@ private fun SettingsPanel(
                 onValueChange = onAmapApiKeyChange,
                 modifier = Modifier.fillMaxWidth()
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                ToggleChip(
-                    text = "Mock",
-                    active = uiState.telemetry.sensorDataSource == "mock",
-                    onClick = { onSensorDataSourceChange("mock") },
-                    modifier = Modifier.weight(1f)
-                )
-                ToggleChip(
-                    text = "真实传感器",
-                    active = uiState.telemetry.sensorDataSource == "real",
-                    onClick = { onSensorDataSourceChange("real") },
-                    modifier = Modifier.weight(1f)
-                )
-            }
             ActionButton(
                 text = "保存视频地址",
                 accent = Color(0xFFF0B84B),
@@ -726,11 +702,15 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                 var isPlaying by remember(streamUrl) { mutableStateOf(true) }
                 var playbackStopped by remember(streamUrl) { mutableStateOf(false) }
                 val rtspPlayer = remember(streamUrl) {
+                    val mediaItem = MediaItem.fromUri(Uri.parse(streamUrl))
+                    val mediaSource = RtspMediaSource.Factory()
+                        .setForceUseRtpTcp(true)
+                        .createMediaSource(mediaItem)
+
                     ExoPlayer.Builder(context).build().apply {
                         playWhenReady = true
                         volume = 1f
-
-                        setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                        setMediaSource(mediaSource)
                         prepare()
                         play()
                     }
@@ -1018,14 +998,13 @@ private fun LocationCard(location: CarLocation, modifier: Modifier = Modifier) {
         ) {
             Text("定位", color = Color(0xFFFFF4D7), style = MaterialTheme.typography.titleMedium)
             InfoRow("手机", "高德")
-            InfoRow(
-                "小车",
-                if (location.valid && location.latitude != null && location.longitude != null) {
-                    "${location.latitude}, ${location.longitude}"
-                } else {
-                    "--"
-                }
-            )
+            InfoRow("来源", location.source)
+            InfoRow("状态", if (location.valid) "已定位" else "未定位")
+            InfoRow("经纬度", location.toCoordinateText())
+            InfoRow("海拔", location.altitudeM.toAltitudeText())
+            InfoRow("卫星数", location.satellites?.toString() ?: "--")
+            InfoRow("速度", location.speedMps.toSpeedText())
+            InfoRow("航向", location.headingDeg.toHeadingText())
         }
     }
 }
@@ -1308,6 +1287,25 @@ private fun InfoRow(label: String, value: String) {
         Spacer(modifier = Modifier.width(12.dp))
         Text(value, color = Color(0xFFFFF4D7), style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+private fun CarLocation.toCoordinateText(): String {
+    if (!valid) return "--"
+    val lat = latitude ?: return "--"
+    val lng = longitude ?: return "--"
+    return String.format(java.util.Locale.getDefault(), "%.6f, %.6f", lat, lng)
+}
+
+private fun Double?.toAltitudeText(): String {
+    return this?.let { String.format(java.util.Locale.getDefault(), "%.1f m", it) } ?: "--"
+}
+
+private fun Double?.toSpeedText(): String {
+    return this?.let { String.format(java.util.Locale.getDefault(), "%.2f m/s", it) } ?: "--"
+}
+
+private fun Double?.toHeadingText(): String {
+    return this?.let { String.format(java.util.Locale.getDefault(), "%.1f°", it) } ?: "--"
 }
 
 private data class MetricCardData(

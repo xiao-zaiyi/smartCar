@@ -17,8 +17,7 @@ data class CarTelemetry(
     val irRightBlocked: Boolean = false,
     val gasWarning: Boolean = false,
     val temperatureC: Float? = null,
-    val humidityPct: Float? = null,
-    val sensorDataSource: String = "mock"
+    val humidityPct: Float? = null
 )
 
 data class CarLocation(

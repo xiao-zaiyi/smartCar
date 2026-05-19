@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import random
 import socket
 import threading
 import time
@@ -71,8 +70,14 @@ TELEMETRY_INTERVAL = 0.5
 SENSOR_INTERVAL = 0.1
 HEARTBEAT_TIMEOUT = 3.0
 SAFE_DISTANCE_CM = 20.0
-GPS_BAUDRATE = 9600
-GPS_PORTS = ("/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0", "/dev/ttyUSB0")
+GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "38400"))
+GPS_PORTS = (
+    os.environ.get("GPS_PORT", "").strip(),
+    "/dev/serial0",
+    "/dev/ttyAMA0",
+    "/dev/ttyS0",
+    "/dev/ttyUSB0",
+)
 DHT_PIN = 4
 DHT_SENSOR_TYPE = os.environ.get("DHT_SENSOR_TYPE", "DHT11").upper()
 DHT_INTERVAL = 2.0
@@ -93,7 +98,6 @@ MQ_SENSOR = 21
 class CarState:
     mode: str = "manual"
     motion: str = "stop"
-    sensor_data_source: str = "mock"
     pwm: int = 0
     buzzer_on: bool = False
     buzzer_manual_override: bool = False
@@ -131,11 +135,6 @@ class SmartCarController:
         self._dht_sensor = self._resolve_dht_sensor()
 
         self._setup_gpio()
-        self._set_sensor_data_source(self.state.sensor_data_source)
-
-    def _is_mock_source(self) -> bool:
-        with self._lock:
-            return self.state.sensor_data_source == "mock"
 
     def _resolve_dht_sensor(self):
         # 通过环境变量切换 DHT11 / DHT22，默认按 DHT11 处理
@@ -293,10 +292,6 @@ class SmartCarController:
         return round(distance, 1)
 
     def _read_inputs(self) -> None:
-        if self._is_mock_source():
-            self._apply_mock_sensor_data()
-            return
-
         distance = self._read_distance()
         ir_left_blocked = GPIO.input(IR_LEFT) == GPIO.LOW
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
@@ -308,28 +303,8 @@ class SmartCarController:
             self.state.ir_right_blocked = ir_right_blocked
             self.state.gas_warning = gas_warning
 
-    def _apply_mock_sensor_data(self) -> None:
-        # Mock 数据保持小幅波动，便于前端联调，同时不要跳变得太夸张。
-        now = time.time()
-        distance = round(35 + 12 * random.uniform(-1.0, 1.0), 1)
-        temperature = round(25 + 3 * random.uniform(-1.0, 1.0), 1)
-        humidity = round(58 + 8 * random.uniform(-1.0, 1.0), 1)
-        left_blocked = int(now) % 9 == 0
-        right_blocked = int(now + 3) % 11 == 0
-        gas_warning = int(now) % 23 == 0
-
-        with self._lock:
-            self.state.distance_cm = max(distance, 8.0)
-            self.state.ir_left_blocked = left_blocked
-            self.state.ir_right_blocked = right_blocked
-            self.state.gas_warning = gas_warning
-            self.state.temperature_c = temperature
-            self.state.humidity_pct = humidity
-
     def _read_temperature_humidity(self) -> None:
         # DHT 读取频率不能太高，所以独立线程每隔几秒采样一次
-        if self._is_mock_source():
-            return
         if self._dht_sensor is None:
             return
 
@@ -445,7 +420,6 @@ class SmartCarController:
 
     def _telemetry_loop(self) -> None:
         while not self._stop_event.is_set():
-            self._update_mock_location()
             # 状态和定位分两类上报，App 侧更容易分别消费
             self._send_json(
                 {
@@ -463,48 +437,6 @@ class SmartCarController:
             )
             self._sleep_interruptible(TELEMETRY_INTERVAL)
 
-    def _update_mock_location(self) -> None:
-        if not self._is_mock_source():
-            return
-
-        # Mock 小车沿小范围矩形轨迹缓慢移动，方便地图页直观看到位置变化
-        now = time.time()
-        phase = int(now / TELEMETRY_INTERVAL) % 40
-        base_lat = 31.230416
-        base_lng = 121.473701
-        step = 0.00003
-
-        if phase < 10:
-            lat = base_lat
-            lng = base_lng + step * phase
-            heading = 90.0
-        elif phase < 20:
-            lat = base_lat + step * (phase - 10)
-            lng = base_lng + step * 10
-            heading = 0.0
-        elif phase < 30:
-            lat = base_lat + step * 10
-            lng = base_lng + step * (30 - phase)
-            heading = 270.0
-        else:
-            lat = base_lat + step * (40 - phase)
-            lng = base_lng
-            heading = 180.0
-
-        with self._lock:
-            self.state.location.update(
-                {
-                    "source": "MOCK",
-                    "valid": True,
-                    "latitude": round(lat, 6),
-                    "longitude": round(lng, 6),
-                    "altitude_m": 12.5,
-                    "speed_mps": 0.6,
-                    "heading_deg": heading,
-                    "satellites": 10,
-                }
-            )
-
     def _snapshot_telemetry(self) -> dict:
         with self._lock:
             return {
@@ -512,7 +444,6 @@ class SmartCarController:
                 "motion": self.state.motion,
                 "pwm": self.state.pwm,
                 "buzzer_on": self.state.buzzer_on,
-                "sensor_data_source": self.state.sensor_data_source,
                 "distance_cm": self.state.distance_cm,
                 "ir_left_blocked": self.state.ir_left_blocked,
                 "ir_right_blocked": self.state.ir_right_blocked,
@@ -534,42 +465,6 @@ class SmartCarController:
 
         self.stop()
         logging.info("mode changed to %s", mode)
-
-    def _set_sensor_data_source(self, source: str) -> None:
-        normalized = source.strip().lower()
-        if normalized not in ("mock", "real"):
-            return
-
-        with self._lock:
-            self.state.sensor_data_source = normalized
-            if normalized == "mock":
-                self.state.location.update(
-                    {
-                        "source": "MOCK",
-                        "valid": True,
-                        "latitude": 31.230416,
-                        "longitude": 121.473701,
-                        "altitude_m": 12.5,
-                        "speed_mps": 0.0,
-                        "heading_deg": 90.0,
-                        "satellites": 10,
-                    }
-                )
-            else:
-                self.state.location.update(
-                    {
-                        "source": "ATK1218-BD",
-                        "valid": False,
-                        "latitude": None,
-                        "longitude": None,
-                        "altitude_m": None,
-                        "speed_mps": None,
-                        "heading_deg": None,
-                        "satellites": None,
-                    }
-                )
-
-        logging.info("sensor data source changed to %s", normalized)
 
     def _set_buzzer(self, enabled: bool) -> None:
         with self._lock:
@@ -596,11 +491,6 @@ class SmartCarController:
             logging.info("buzzer enabled=%s", payload.get("enabled", False))
         elif msg_type == "mode":
             logging.info("mode change requested: %s", payload.get("mode", "manual"))
-        elif msg_type == "config":
-            logging.info(
-                "config sensor_data_source=%s",
-                payload.get("sensor_data_source", "mock"),
-            )
         elif msg_type == "heartbeat":
             pass
             # logging.info("heartbeat client=%s", payload.get("client", "unknown"))
@@ -622,8 +512,6 @@ class SmartCarController:
             self._set_buzzer(bool(payload.get("enabled", False)))
         elif msg_type == "mode":
             self._set_mode(str(payload.get("mode", "manual")))
-        elif msg_type == "config":
-            self._set_sensor_data_source(str(payload.get("sensor_data_source", "mock")))
         elif msg_type == "heartbeat":
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
@@ -741,11 +629,14 @@ class SmartCarController:
             return None
 
         for port in GPS_PORTS:
+            if not port:
+                continue
             try:
                 handle = serial.Serial(port, GPS_BAUDRATE, timeout=1)
                 logging.info("gps port opened: %s", port)
                 return handle
-            except Exception:
+            except Exception as exc:
+                logging.warning("gps open failed: %s (%s)", port, exc)
                 continue
         return None
 
@@ -764,10 +655,6 @@ class SmartCarController:
             return
 
         while not self._stop_event.is_set():
-            if self._is_mock_source():
-                self._sleep_interruptible(1.0)
-                continue
-
             handle = self._open_gps_port()
             if handle is None:
                 self._sleep_interruptible(2.0)
@@ -778,15 +665,22 @@ class SmartCarController:
 
             try:
                 while not self._stop_event.is_set():
-                    raw = handle.readline().decode("utf-8", errors="ignore").strip()
+                    raw_bytes = handle.readline()
+                    raw = raw_bytes.decode("ascii", errors="ignore").strip()
+                    if not raw:
+                        if raw_bytes:
+                            logging.info("gps bytes: %s", raw_bytes.hex(" "))
+                        continue
                     if not raw.startswith("$"):
+                        logging.info("gps bytes: %s", raw_bytes.hex(" "))
                         continue
 
-                    # 只解析常见的 RMC/GGA 语句，先保证稳定可用
                     location = self._parse_nmea(raw)
                     if location is None:
+                        logging.info("gps raw: %s", raw)
                         continue
 
+                    logging.info("gps %s", self._format_location_log(location))
                     with self._lock:
                         self.state.location.update(location)
             except Exception as exc:
@@ -802,11 +696,16 @@ class SmartCarController:
 
     def _parse_nmea(self, sentence: str) -> Optional[dict]:
         # 北斗模块通常输出 NMEA 语句，优先解析 RMC 和 GGA
-        parts = sentence.split(",")
+        cleaned = sentence.strip()
+        if "*" in cleaned:
+            cleaned = cleaned.split("*", 1)[0]
+
+        parts = cleaned.split(",")
         if len(parts) < 6:
             return None
 
-        msg_type = parts[0]
+        msg_type = parts[0][1:] if parts[0].startswith("$") else parts[0]
+        msg_type = msg_type.upper()
 
         if msg_type.endswith("RMC"):
             # RMC 含有效标志、经纬度、速度和航向，适合做主定位字段
@@ -842,6 +741,24 @@ class SmartCarController:
             }
 
         return None
+
+    def _format_location_log(self, location: dict) -> str:
+        valid = "有效" if location.get("valid") else "无效"
+        latitude = location.get("latitude")
+        longitude = location.get("longitude")
+        altitude = location.get("altitude_m")
+        speed = location.get("speed_mps")
+        heading = location.get("heading_deg")
+        satellites = location.get("satellites")
+        return (
+            f"定位{valid} "
+            f"纬度={latitude if latitude is not None else 'N/A'} "
+            f"经度={longitude if longitude is not None else 'N/A'} "
+            f"海拔={altitude if altitude is not None else 'N/A'}m "
+            f"速度={speed if speed is not None else 'N/A'}m/s "
+            f"航向={heading if heading is not None else 'N/A'}° "
+            f"卫星数={satellites if satellites is not None else 'N/A'}"
+        )
 
     @staticmethod
     def _nmea_to_decimal(raw_value: str, hemisphere: str) -> Optional[float]:

@@ -138,29 +138,6 @@ class SmartCarClient {
         )
     }
 
-    fun updateSensorDataSource(source: String) {
-        val normalized = source.trim().lowercase()
-        if (normalized !in setOf("mock", "real")) return
-
-        _uiState.update {
-            it.copy(
-                telemetry = it.telemetry.copy(sensorDataSource = normalized),
-                recentLogs = prependLog(
-                    it.recentLogs,
-                    "数据源已切换为${if (normalized == "mock") "Mock" else "真实传感器"}"
-                )
-            )
-        }
-
-        if (_uiState.value.connectionStatus == ConnectionStatus.CONNECTED) {
-            sendMessage(
-                type = "config",
-                data = JSONObject()
-                    .put("sensor_data_source", normalized)
-            )
-        }
-    }
-
     fun close() {
         disconnect()
     }
@@ -200,12 +177,6 @@ class SmartCarClient {
                     connectionMessage = "小车在线"
                 )
             }
-
-            sendMessage(
-                type = "config",
-                data = JSONObject()
-                    .put("sensor_data_source", _uiState.value.telemetry.sensorDataSource)
-            )
 
             heartbeatJob = scope.launch {
                 while (true) {
@@ -297,11 +268,7 @@ class SmartCarClient {
                             irRightBlocked = data.optBoolean("ir_right_blocked", false),
                             gasWarning = data.optBoolean("gas_warning", false),
                             temperatureC = data.optNumberOrNull("temperature_c")?.toFloat(),
-                            humidityPct = data.optNumberOrNull("humidity_pct")?.toFloat(),
-                            sensorDataSource = data.optString(
-                                "sensor_data_source",
-                                it.telemetry.sensorDataSource
-                            )
+                            humidityPct = data.optNumberOrNull("humidity_pct")?.toFloat()
                         ),
                         lastUpdatedAt = System.currentTimeMillis()
                     )

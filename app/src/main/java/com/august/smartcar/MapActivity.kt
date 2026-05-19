@@ -23,6 +23,7 @@ import com.amap.api.maps.model.LatLng
 import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.PolylineOptions
 import com.august.smartcar.model.CarLocation
+import java.util.Locale
 
 class MapActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -182,7 +183,7 @@ class MapActivity : ComponentActivity() {
         }
 
         phoneLocationText.text = "手机：${phoneLatLng.toDisplayText()}"
-        carLocationText.text = "小车：${carLatLng.toDisplayText()}  来源 ${latestCarLocation.source}"
+        carLocationText.text = latestCarLocation.toDisplaySummary(carLatLng)
         focusMapIfNeeded()
     }
 
@@ -286,7 +287,28 @@ class MapActivity : ComponentActivity() {
 
     private fun LatLng?.toDisplayText(): String {
         if (this == null) return "--"
-        return String.format(java.util.Locale.getDefault(), "%.6f, %.6f", latitude, longitude)
+        return String.format(Locale.getDefault(), "%.6f, %.6f", latitude, longitude)
+    }
+
+    private fun CarLocation.toDisplaySummary(carLatLng: LatLng?): String {
+        val altitudeText = altitudeM?.let { String.format(Locale.getDefault(), "%.1f m", it) } ?: "--"
+        val speedText = speedMps?.let { String.format(Locale.getDefault(), "%.2f m/s", it) } ?: "--"
+        val headingText = headingDeg?.let { String.format(Locale.getDefault(), "%.1f°", it) } ?: "--"
+        val satellitesText = satellites?.toString() ?: "--"
+        return buildString {
+            append("小车：")
+            append(carLatLng.toDisplayText())
+            append("  来源 ")
+            append(source)
+            append("  海拔 ")
+            append(altitudeText)
+            append("  卫星 ")
+            append(satellitesText)
+            append("  速度 ")
+            append(speedText)
+            append("  航向 ")
+            append(headingText)
+        }
     }
 
     private fun safeFinish() {
