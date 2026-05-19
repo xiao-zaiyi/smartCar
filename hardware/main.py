@@ -294,7 +294,8 @@ class SmartCarController:
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
         gas_warning = GPIO.input(MQ_SENSOR) == GPIO.LOW
 
-        #logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
+        logging.info("超声波距离=%s cm", distance if distance is not None else "--")
+        # logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
 
         with self._lock:
             self.state.distance_cm = distance
