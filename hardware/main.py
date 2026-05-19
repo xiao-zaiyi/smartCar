@@ -294,6 +294,8 @@ class SmartCarController:
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
         gas_warning = GPIO.input(MQ_SENSOR) == GPIO.LOW
 
+        #logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
+
         with self._lock:
             self.state.distance_cm = distance
             self.state.ir_left_blocked = ir_left_blocked
@@ -320,7 +322,7 @@ class SmartCarController:
             self._log_dht_failure("temperature or humidity is None")
             return
         temperature = float(temperature) - 4
-        logging.info("DHT 温度=%.1f°C 湿度=%.1f%%", float(temperature), float(humidity))
+        # logging.info("DHT 温度=%.1f°C 湿度=%.1f%%", float(temperature), float(humidity))
         with self._lock:
             self.state.temperature_c = round(float(temperature), 1)
             self.state.humidity_pct = round(float(humidity), 1)
