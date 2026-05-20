@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -42,8 +43,27 @@ except ImportError:
             return _MockGPIO.HIGH
 
         @staticmethod
+        def PWM(pin, frequency):
+            return _MockPWM(pin, frequency)
+
+        @staticmethod
         def cleanup():
             return None
+
+    class _MockPWM:
+        def __init__(self, pin, frequency):
+            self.pin = pin
+            self.frequency = frequency
+            self.duty_cycle = 0
+
+        def start(self, duty_cycle):
+            self.duty_cycle = duty_cycle
+
+        def ChangeDutyCycle(self, duty_cycle):
+            self.duty_cycle = duty_cycle
+
+        def stop(self):
+            self.duty_cycle = 0
 
     GPIO = _MockGPIO()
 
@@ -70,6 +90,9 @@ HEARTBEAT_TIMEOUT = 3.0
 SAFE_DISTANCE_CM = 20.0
 BUZZER_ON_DURATION = 0.15
 BUZZER_OFF_DURATION = 0.35
+PWM_FREQUENCY_HZ = 200
+DEFAULT_MANUAL_PWM = 70
+AUTO_DRIVE_PWM = 65
 GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "38400"))
 GPS_PORTS = (
     os.environ.get("GPS_PORT", "").strip(),
@@ -134,6 +157,8 @@ class SmartCarController:
         self._dht_sensor = self._resolve_dht_sensor()
         self._buzzer_pattern_on = False
         self._buzzer_pattern_switched_at = time.monotonic()
+        self._motor_pwm = {}
+        self._last_motor_signature = None
 
         self._setup_gpio()
 
@@ -149,6 +174,8 @@ class SmartCarController:
             GPIO.setup(pin, GPIO.OUT)
             GPIO.output(pin, GPIO.LOW)
 
+        self._setup_motor_pwm()
+
         GPIO.setup(BUZZER, GPIO.OUT)
         GPIO.output(BUZZER, GPIO.HIGH)
 
@@ -158,6 +185,29 @@ class SmartCarController:
         GPIO.setup(MQ_SENSOR, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
         self.stop()
+
+    def _setup_motor_pwm(self) -> None:
+        for pin in (IN1, IN2, IN3, IN4):
+            try:
+                pwm = GPIO.PWM(pin, PWM_FREQUENCY_HZ)
+                pwm.start(0)
+                self._motor_pwm[pin] = pwm
+            except Exception as exc:
+                logging.warning("motor pwm init failed on GPIO %s: %s", pin, exc)
+
+        if len(self._motor_pwm) == 4:
+            logging.info(
+                "motor pwm enabled on IN1/IN2/IN3/IN4 at %sHz; L298N ENA/ENB can stay jumpered high",
+                PWM_FREQUENCY_HZ,
+            )
+
+    def _stop_motor_pwm(self) -> None:
+        for pwm in self._motor_pwm.values():
+            try:
+                pwm.stop()
+            except Exception:
+                pass
+        self._motor_pwm.clear()
 
     def start(self) -> None:
         if not GPIO_AVAILABLE:
@@ -198,6 +248,7 @@ class SmartCarController:
                 self._dht_sensor.exit()
             except Exception:
                 pass
+        self._stop_motor_pwm()
         GPIO.cleanup()
         logging.info("GPIO cleaned up")
 
@@ -207,45 +258,69 @@ class SmartCarController:
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             time.sleep(0.02)
 
-    def move_forward(self) -> None:
-        GPIO.output(IN1, GPIO.HIGH)
-        GPIO.output(IN2, GPIO.LOW)
-        GPIO.output(IN3, GPIO.HIGH)
-        GPIO.output(IN4, GPIO.LOW)
-        with self._lock:
-            self.state.motion = "forward"
+    def _clamp_pwm(self, pwm: Optional[int], default_value: int = 0) -> int:
+        if pwm is None:
+            return default_value
+        return max(0, min(100, int(pwm)))
 
-    def move_backward(self) -> None:
-        GPIO.output(IN1, GPIO.LOW)
-        GPIO.output(IN2, GPIO.HIGH)
-        GPIO.output(IN3, GPIO.LOW)
-        GPIO.output(IN4, GPIO.HIGH)
-        with self._lock:
-            self.state.motion = "backward"
+    def _set_pin_duty(self, pin: int, duty_cycle: float) -> None:
+        duty_cycle = max(0.0, min(100.0, float(duty_cycle)))
+        pwm = self._motor_pwm.get(pin)
+        if pwm is not None:
+            pwm.ChangeDutyCycle(duty_cycle)
+        else:
+            GPIO.output(pin, GPIO.HIGH if duty_cycle > 0 else GPIO.LOW)
 
-    def turn_left(self) -> None:
-        GPIO.output(IN1, GPIO.LOW)
-        GPIO.output(IN2, GPIO.HIGH)
-        GPIO.output(IN3, GPIO.HIGH)
-        GPIO.output(IN4, GPIO.LOW)
-        with self._lock:
-            self.state.motion = "left"
+    def _set_motor_side(self, forward_pin: int, backward_pin: int, speed: int) -> None:
+        speed = max(-100, min(100, int(speed)))
+        if speed > 0:
+            self._set_pin_duty(forward_pin, speed)
+            self._set_pin_duty(backward_pin, 0)
+        elif speed < 0:
+            self._set_pin_duty(forward_pin, 0)
+            self._set_pin_duty(backward_pin, abs(speed))
+        else:
+            self._set_pin_duty(forward_pin, 0)
+            self._set_pin_duty(backward_pin, 0)
 
-    def turn_right(self) -> None:
-        GPIO.output(IN1, GPIO.HIGH)
-        GPIO.output(IN2, GPIO.LOW)
-        GPIO.output(IN3, GPIO.LOW)
-        GPIO.output(IN4, GPIO.HIGH)
+    def _drive(self, left_speed: int, right_speed: int, motion: str) -> None:
+        left_speed = max(-100, min(100, int(left_speed)))
+        right_speed = max(-100, min(100, int(right_speed)))
+        self._set_motor_side(IN1, IN2, left_speed)
+        self._set_motor_side(IN3, IN4, right_speed)
+
         with self._lock:
-            self.state.motion = "right"
+            self.state.motion = motion
+
+        signature = (motion, left_speed, right_speed)
+        if signature != self._last_motor_signature:
+            logging.info(
+                "motor motion=%s left=%s right=%s pwm=%s",
+                motion,
+                left_speed,
+                right_speed,
+                max(abs(left_speed), abs(right_speed)),
+            )
+            self._last_motor_signature = signature
+
+    def move_forward(self, pwm: Optional[int] = None) -> None:
+        applied_pwm = self._clamp_pwm(pwm)
+        self._drive(applied_pwm, applied_pwm, "forward")
+
+    def move_backward(self, pwm: Optional[int] = None) -> None:
+        applied_pwm = self._clamp_pwm(pwm)
+        self._drive(-applied_pwm, -applied_pwm, "backward")
+
+    def turn_left(self, pwm: Optional[int] = None) -> None:
+        applied_pwm = self._clamp_pwm(pwm)
+        self._drive(-applied_pwm, applied_pwm, "left")
+
+    def turn_right(self, pwm: Optional[int] = None) -> None:
+        applied_pwm = self._clamp_pwm(pwm)
+        self._drive(applied_pwm, -applied_pwm, "right")
 
     def stop(self) -> None:
-        GPIO.output(IN1, GPIO.LOW)
-        GPIO.output(IN2, GPIO.LOW)
-        GPIO.output(IN3, GPIO.LOW)
-        GPIO.output(IN4, GPIO.LOW)
-        with self._lock:
-            self.state.motion = "stop"
+        self._drive(0, 0, "stop")
 
     def buzzer_on(self) -> None:
         GPIO.output(BUZZER, GPIO.LOW)
@@ -367,21 +442,31 @@ class SmartCarController:
         logging.warning("DHT read failed: %s", reason)
 
     def _apply_manual_action(self, action: str) -> None:
+        with self._lock:
+            requested_pwm = self.state.pwm
+
         if action == "forward":
-            self.move_forward()
+            self.move_forward(requested_pwm)
         elif action == "backward":
-            self.move_backward()
+            self.move_backward(requested_pwm)
         elif action == "left":
-            self.turn_left()
+            self.turn_left(requested_pwm)
         elif action == "right":
-            self.turn_right()
+            self.turn_right(requested_pwm)
         else:
             self.stop()
 
-    def _update_control_state(self, payload: dict) -> None:
+    def _update_control_state(self, payload: dict, action: str) -> None:
         # 当前控制协议只保留方向和 PWM，方便树莓派端直接映射到电机控制。
+        requested_pwm = self._safe_int(payload.get("pwm"))
+        if action == "stop":
+            pwm = 0
+        elif requested_pwm is None:
+            pwm = DEFAULT_MANUAL_PWM
+        else:
+            pwm = self._clamp_pwm(requested_pwm)
         with self._lock:
-            self.state.pwm = max(0, min(100, self._safe_int(payload.get("pwm")) or 0))
+            self.state.pwm = pwm
 
     def _apply_auto_logic(self) -> None:
         # 自动模式优先级：
@@ -406,34 +491,34 @@ class SmartCarController:
             self._apply_buzzer_state(auto_requested=True)
             self._sleep_interruptible(0.15)
             self._apply_buzzer_state(auto_requested=False)
-            self.move_backward()
+            self.move_backward(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.2)
             self.stop()
             if random.choice((True, False)):
-                self.turn_left()
+                self.turn_left(AUTO_DRIVE_PWM)
             else:
-                self.turn_right()
+                self.turn_right(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.2)
             self.stop()
             return
 
         if left_blocked and right_blocked:
-            self.move_backward()
+            self.move_backward(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.2)
             self.stop()
             return
 
         if left_blocked:
-            self.turn_right()
+            self.turn_right(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.1)
             return
 
         if right_blocked:
-            self.turn_left()
+            self.turn_left(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.1)
             return
 
-        self.move_forward()
+        self.move_forward(AUTO_DRIVE_PWM)
 
     def _sensor_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -557,7 +642,7 @@ class SmartCarController:
 
         if msg_type == "control":
             action = str(payload.get("action", "stop"))
-            self._update_control_state(payload)
+            self._update_control_state(payload, action)
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
             if self.state.mode == "manual" or action == "stop":
