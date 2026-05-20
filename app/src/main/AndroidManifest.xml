@@ -25,7 +25,6 @@
             android:name="com.august.smartcar.MapActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:process=":map"
             android:theme="@style/Theme.SmartCar" />
         <activity
             android:name="com.august.smartcar.MainActivity"

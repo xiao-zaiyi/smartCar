@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -23,9 +24,15 @@ import com.amap.api.maps.model.LatLng
 import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.PolylineOptions
 import com.august.smartcar.model.CarLocation
+import com.august.smartcar.model.NavigationState
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MapActivity : ComponentActivity() {
+    private val client get() = SmartCarSession.client
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val refreshRunnable = object : Runnable {
         override fun run() {
@@ -34,6 +41,7 @@ class MapActivity : ComponentActivity() {
             mainHandler.postDelayed(this, 1000L)
         }
     }
+
     private var lastFocusMode = FOCUS_AUTO
     private lateinit var mapView: MapView
     private var map: AMap? = null
@@ -41,9 +49,13 @@ class MapActivity : ComponentActivity() {
     private lateinit var phoneLocationText: TextView
     private lateinit var carLocationText: TextView
     private lateinit var routePlanText: TextView
+    private lateinit var targetPointText: TextView
+    private lateinit var navigationStatusText: TextView
 
     private var latestPhoneLocation: LatLng? = null
     private var latestCarLocation: CarLocation = CarLocation()
+    private var latestNavigationState: NavigationState = NavigationState()
+    private var selectedTargetPoint: LatLng? = null
     private var plannedRouteActive = false
     private var shouldRecenterCamera = true
 
@@ -56,6 +68,8 @@ class MapActivity : ComponentActivity() {
         phoneLocationText = findViewById(R.id.phoneLocationText)
         carLocationText = findViewById(R.id.carLocationText)
         routePlanText = findViewById(R.id.routePlanText)
+        targetPointText = findViewById(R.id.targetPointText)
+        navigationStatusText = findViewById(R.id.navigationStatusText)
 
         val savedKey = resolveAmapApiKey(this)
         initAmapSdk(this, savedKey)
@@ -66,7 +80,20 @@ class MapActivity : ComponentActivity() {
             uiSettings.isCompassEnabled = false
             uiSettings.isRotateGesturesEnabled = true
             uiSettings.isTiltGesturesEnabled = false
+            setOnMapLongClickListener { latLng ->
+                selectedTargetPoint = latLng
+                plannedRouteActive = true
+                shouldRecenterCamera = true
+                renderMap()
+                Toast.makeText(
+                    this@MapActivity,
+                    "已选择目标点：${latLng.toDisplayText()}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
         }
+
+        restoreNavigationTarget()
 
         findViewById<Button>(R.id.backButton).setOnClickListener {
             safeFinish()
@@ -91,8 +118,19 @@ class MapActivity : ComponentActivity() {
             renderMap()
         }
         findViewById<Button>(R.id.refreshMapButton).setOnClickListener {
-            plannedRouteActive = false
             refreshMapSnapshot()
+        }
+        findViewById<Button>(R.id.startNavigationButton).setOnClickListener {
+            startNavigation()
+        }
+        findViewById<Button>(R.id.cancelNavigationButton).setOnClickListener {
+            client.cancelNavigation()
+            latestNavigationState = latestNavigationState.copy(
+                active = false,
+                status = "cancelled",
+                message = "导航已取消"
+            )
+            renderMap()
         }
 
         ensureLocationPermission()
@@ -134,6 +172,11 @@ class MapActivity : ComponentActivity() {
         if (!activityAlive || isFinishing || isDestroyed) return
         latestCarLocation = SmartCarSnapshotStore.loadLocation(this)
         latestPhoneLocation = resolvePhoneLocation()
+        latestNavigationState = client.uiState.value.navigation
+
+        if (selectedTargetPoint == null && latestNavigationState.active) {
+            selectedTargetPoint = latestNavigationState.toTargetLatLng()
+        }
         renderMap()
     }
 
@@ -142,9 +185,11 @@ class MapActivity : ComponentActivity() {
         val activeMap = map ?: return
         val phoneLatLng = latestPhoneLocation
         val carLatLng = latestCarLocation.toLatLng()
-        val routePoints = buildPlannedRoute(phoneLatLng, carLatLng)
+        val targetLatLng = selectedTargetPoint ?: latestNavigationState.toTargetLatLng()
+        val routePoints = buildPlannedRoute(carLatLng, targetLatLng)
 
         activeMap.clear()
+
         phoneLatLng?.let {
             activeMap.addMarker(
                 MarkerOptions()
@@ -153,6 +198,7 @@ class MapActivity : ComponentActivity() {
                     .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
             )
         }
+
         carLatLng?.let {
             activeMap.addMarker(
                 MarkerOptions()
@@ -162,6 +208,17 @@ class MapActivity : ComponentActivity() {
                     .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_ORANGE))
             )
         }
+
+        targetLatLng?.let {
+            activeMap.addMarker(
+                MarkerOptions()
+                    .position(it)
+                    .title("目标点")
+                    .snippet("长按地图重新选择")
+                    .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_GREEN))
+            )
+        }
+
         if (plannedRouteActive && routePoints.size >= 2) {
             activeMap.addPolyline(
                 PolylineOptions()
@@ -177,14 +234,58 @@ class MapActivity : ComponentActivity() {
                     .width(10f)
                     .color(android.graphics.Color.argb(140, 240, 184, 75))
             )
-            routePlanText.text = "路径规划：待规划"
+            routePlanText.text = "路径规划：待规划，长按地图选择目标点"
         } else {
-            routePlanText.text = "路径规划：缺少手机或小车位置"
+            routePlanText.text = "路径规划：缺少小车定位或目标点"
         }
 
         phoneLocationText.text = "手机：${phoneLatLng.toDisplayText()}"
         carLocationText.text = latestCarLocation.toDisplaySummary(carLatLng)
+        targetPointText.text = "目标点：${targetLatLng.toDisplayText()}"
+        navigationStatusText.text = buildNavigationStatusText(targetLatLng)
         focusMapIfNeeded()
+    }
+
+    private fun buildNavigationStatusText(targetLatLng: LatLng?): String {
+        val distanceText = latestNavigationState.distanceM
+            ?.let { String.format(Locale.getDefault(), "%.1f m", it) }
+            ?: "--"
+        val bearingText = latestNavigationState.bearingDeg
+            ?.let { String.format(Locale.getDefault(), "%.1f°", it) }
+            ?: "--"
+        val targetText = targetLatLng.toDisplayText()
+        return "导航状态：${latestNavigationState.message}  目标 $targetText  距离 $distanceText  方位 $bearingText"
+    }
+
+    private fun restoreNavigationTarget() {
+        val state = client.uiState.value.navigation
+        latestNavigationState = state
+        selectedTargetPoint = state.toTargetLatLng()
+    }
+
+    private fun startNavigation() {
+        val target = selectedTargetPoint
+        if (target == null) {
+            Toast.makeText(this, "请先长按地图选择目标点", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!latestCarLocation.valid || latestCarLocation.latitude == null || latestCarLocation.longitude == null) {
+            Toast.makeText(this, "小车当前位置无效，无法开始导航", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        plannedRouteActive = true
+        client.sendNavigationTarget(target.latitude, target.longitude)
+        latestNavigationState = latestNavigationState.copy(
+            active = true,
+            status = "pending",
+            message = "导航目标已发送",
+            targetLatitude = target.latitude,
+            targetLongitude = target.longitude,
+            distanceM = distanceMeters(latestCarLocation.toLatLng(), target),
+            bearingDeg = bearingBetween(latestCarLocation.toLatLng(), target)
+        )
+        renderMap()
     }
 
     private fun focusMapIfNeeded() {
@@ -197,20 +298,24 @@ class MapActivity : ComponentActivity() {
         val activeMap = map ?: return
         val phoneLatLng = latestPhoneLocation
         val carLatLng = latestCarLocation.toLatLng()
+        val targetLatLng = selectedTargetPoint ?: latestNavigationState.toTargetLatLng()
 
-        if (lastFocusMode == FOCUS_AUTO && phoneLatLng != null && carLatLng != null) {
-            val center = LatLng(
-                (phoneLatLng.latitude + carLatLng.latitude) / 2.0,
-                (phoneLatLng.longitude + carLatLng.longitude) / 2.0
-            )
-            activeMap.moveCamera(CameraUpdateFactory.newLatLngZoom(center, 14f))
-            return
+        if (lastFocusMode == FOCUS_AUTO) {
+            val focusPoints = listOfNotNull(phoneLatLng, carLatLng, targetLatLng)
+            if (focusPoints.isNotEmpty()) {
+                val center = LatLng(
+                    focusPoints.map { it.latitude }.average(),
+                    focusPoints.map { it.longitude }.average()
+                )
+                activeMap.moveCamera(CameraUpdateFactory.newLatLngZoom(center, 15f))
+                return
+            }
         }
 
         val focusPoint = when (lastFocusMode) {
-            FOCUS_PHONE -> phoneLatLng ?: carLatLng
-            FOCUS_CAR -> carLatLng ?: phoneLatLng
-            else -> carLatLng ?: phoneLatLng
+            FOCUS_PHONE -> phoneLatLng ?: carLatLng ?: targetLatLng
+            FOCUS_CAR -> carLatLng ?: targetLatLng ?: phoneLatLng
+            else -> targetLatLng ?: carLatLng ?: phoneLatLng
         } ?: return
 
         activeMap.moveCamera(CameraUpdateFactory.newLatLngZoom(focusPoint, 16f))
@@ -276,12 +381,18 @@ class MapActivity : ComponentActivity() {
         return LatLng(lat, lng)
     }
 
-    private fun buildPlannedRoute(phoneLatLng: LatLng?, carLatLng: LatLng?): List<LatLng> {
-        if (phoneLatLng == null || carLatLng == null) return emptyList()
+    private fun NavigationState.toTargetLatLng(): LatLng? {
+        val lat = targetLatitude ?: return null
+        val lng = targetLongitude ?: return null
+        return LatLng(lat, lng)
+    }
+
+    private fun buildPlannedRoute(carLatLng: LatLng?, targetLatLng: LatLng?): List<LatLng> {
+        if (carLatLng == null || targetLatLng == null) return emptyList()
         return listOf(
             carLatLng,
-            LatLng(carLatLng.latitude, phoneLatLng.longitude),
-            phoneLatLng
+            LatLng(carLatLng.latitude, targetLatLng.longitude),
+            targetLatLng
         )
     }
 
@@ -321,5 +432,32 @@ class MapActivity : ComponentActivity() {
         private const val FOCUS_AUTO = 0
         private const val FOCUS_PHONE = 1
         private const val FOCUS_CAR = 2
+
+        private fun distanceMeters(from: LatLng?, to: LatLng?): Double? {
+            if (from == null || to == null) return null
+            val result = FloatArray(1)
+            Location.distanceBetween(
+                from.latitude,
+                from.longitude,
+                to.latitude,
+                to.longitude,
+                result
+            )
+            return result[0].toDouble()
+        }
+
+        private fun bearingBetween(from: LatLng?, to: LatLng?): Double? {
+            if (from == null || to == null) return null
+            val fromLat = Math.toRadians(from.latitude)
+            val fromLng = Math.toRadians(from.longitude)
+            val toLat = Math.toRadians(to.latitude)
+            val toLng = Math.toRadians(to.longitude)
+            val deltaLng = toLng - fromLng
+
+            val y = sin(deltaLng) * cos(toLat)
+            val x = cos(fromLat) * sin(toLat) - sin(fromLat) * cos(toLat) * cos(deltaLng)
+            val bearing = Math.toDegrees(atan2(y, x))
+            return (bearing + 360.0) % 360.0
+        }
     }
 }

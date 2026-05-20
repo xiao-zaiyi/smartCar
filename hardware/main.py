@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from math import atan2, cos, radians, sin
 from typing import Optional
 
 try:
@@ -31,7 +32,7 @@ except ImportError:
             return None
 
         @staticmethod
-        def setup(pin, mode, pull_up_down=None):
+        def setup(pin, mode, pull_up_down=None, initial=None):
             return None
 
         @staticmethod
@@ -82,18 +83,41 @@ logging.basicConfig(
 )
 
 
+# TCP 控制服务监听地址，0.0.0.0 表示接受局域网任意来源连接
 HOST = "0.0.0.0"
+# App 与树莓派通信所用的控制端口
 CONTROL_PORT = 8001
+# 遥测与定位状态上报周期，单位秒
 TELEMETRY_INTERVAL = 0.5
+# 传感器主循环的执行周期，单位秒
 SENSOR_INTERVAL = 0.1
+# 心跳超时阈值，当前保留但不再参与停车/报警逻辑
 HEARTBEAT_TIMEOUT = 3.0
+# 超声波安全距离阈值，小于该值视为前方有危险
 SAFE_DISTANCE_CM = 20.0
+# 蜂鸣器报警时单次鸣叫持续时间，单位秒
 BUZZER_ON_DURATION = 0.15
+# 蜂鸣器报警时两次鸣叫之间的停顿时间，单位秒
 BUZZER_OFF_DURATION = 0.35
+# L298N PWM 输出频率，数值越高越安静，但过高可能影响低速扭矩
 PWM_FREQUENCY_HZ = 200
+# 手机手动控制未显式传入 PWM 时使用的默认速度
 DEFAULT_MANUAL_PWM = 70
-AUTO_DRIVE_PWM = 65
+# 自动避障/自动巡航默认前进速度，可通过环境变量覆盖
+AUTO_DRIVE_PWM = int(os.environ.get("AUTO_DRIVE_PWM", "30"))
+# 自动导航修正方向时的默认转向速度，可通过环境变量覆盖
+NAVIGATION_TURN_PWM = int(os.environ.get("NAVIGATION_TURN_PWM", "30"))
+# 导航时允许的航向误差，超过该角度才执行转向修正
+NAVIGATION_TURN_THRESHOLD_DEG = 18.0
+# 导航到目标点的判定半径，进入该范围就视为到达
+NAVIGATION_REACHED_DISTANCE_M = 2.5
+# 左侧电机方向是否整体取反，用于适配减速箱朝向或接线反向
+LEFT_MOTOR_REVERSED = True
+# 右侧电机方向是否整体取反，用于适配减速箱朝向或接线反向
+RIGHT_MOTOR_REVERSED = True
+# 北斗模块串口波特率
 GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "38400"))
+# 按优先级尝试打开的 GPS 串口设备列表
 GPS_PORTS = (
     os.environ.get("GPS_PORT", "").strip(),
     "/dev/serial0",
@@ -101,15 +125,17 @@ GPS_PORTS = (
     "/dev/ttyS0",
     "/dev/ttyUSB0",
 )
+# DHT11 使用的 BCM 引脚
 DHT_PIN = 4
+# DHT11 采样周期，读取太快容易失败
 DHT_INTERVAL = 4.0
 
 
-# 电机驱动
+# 电机驱动引脚，采用 BCM 编码
 IN1, IN2 = 17, 27
 IN3, IN4 = 22, 23
 
-# 传感器
+# 传感器与蜂鸣器引脚，采用 BCM 编码
 TRIG, ECHO = 5, 6
 IR_LEFT, IR_RIGHT = 13, 19
 BUZZER = 26
@@ -131,6 +157,17 @@ class CarState:
     temperature_c: Optional[float] = None
     humidity_pct: Optional[float] = None
     last_heartbeat: float = 0.0
+    navigation: dict = field(
+        default_factory=lambda: {
+            "active": False,
+            "status": "idle",
+            "message": "未设置目标点",
+            "target_latitude": None,
+            "target_longitude": None,
+            "distance_m": None,
+            "bearing_deg": None,
+        }
+    )
     location: dict = field(
         default_factory=lambda: {
             "source": "ATK1218-BD",
@@ -157,6 +194,7 @@ class SmartCarController:
         self._dht_sensor = self._resolve_dht_sensor()
         self._buzzer_pattern_on = False
         self._buzzer_pattern_switched_at = time.monotonic()
+        self._last_buzzer_signature = None
         self._motor_pwm = {}
         self._last_motor_signature = None
 
@@ -171,12 +209,13 @@ class SmartCarController:
         GPIO.setmode(GPIO.BCM)
 
         for pin in (IN1, IN2, IN3, IN4, TRIG):
-            GPIO.setup(pin, GPIO.OUT)
+            GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
             GPIO.output(pin, GPIO.LOW)
 
         self._setup_motor_pwm()
 
-        GPIO.setup(BUZZER, GPIO.OUT)
+        # 低电平触发蜂鸣器：初始化为输出时直接拉高，尽量避免上电瞬间误响
+        GPIO.setup(BUZZER, GPIO.OUT, initial=GPIO.HIGH)
         GPIO.output(BUZZER, GPIO.HIGH)
 
         GPIO.setup(ECHO, GPIO.IN)
@@ -286,8 +325,10 @@ class SmartCarController:
     def _drive(self, left_speed: int, right_speed: int, motion: str) -> None:
         left_speed = max(-100, min(100, int(left_speed)))
         right_speed = max(-100, min(100, int(right_speed)))
-        self._set_motor_side(IN1, IN2, left_speed)
-        self._set_motor_side(IN3, IN4, right_speed)
+        effective_left_speed = -left_speed if LEFT_MOTOR_REVERSED else left_speed
+        effective_right_speed = -right_speed if RIGHT_MOTOR_REVERSED else right_speed
+        self._set_motor_side(IN1, IN2, effective_left_speed)
+        self._set_motor_side(IN3, IN4, effective_right_speed)
 
         with self._lock:
             self.state.motion = motion
@@ -332,7 +373,14 @@ class SmartCarController:
         with self._lock:
             self.state.buzzer_on = False
 
-    def _apply_buzzer_state(self, auto_requested: bool) -> None:
+    def _log_buzzer_state(self, enabled: bool, reason: str) -> None:
+        signature = (enabled, reason)
+        if signature == self._last_buzzer_signature:
+            return
+        self._last_buzzer_signature = signature
+        logging.info("buzzer effective=%s reason=%s gpio=%s", enabled, reason, BUZZER)
+
+    def _apply_buzzer_state(self, auto_requested: bool, reason: str = "manual") -> None:
         # 蜂鸣器支持两种来源：
         # 1. 自动安全策略，优先级最高，遇到紧急情况必须报警
         # 2. App 手动开关，只有在无紧急情况时才生效
@@ -349,20 +397,25 @@ class SmartCarController:
 
             if self._buzzer_pattern_on:
                 self.buzzer_on()
+                self._log_buzzer_state(True, reason)
             else:
                 self.buzzer_off()
+                self._log_buzzer_state(False, f"{reason}_gap")
             return
 
         if not manual_override:
             self.buzzer_off()
             self._buzzer_pattern_on = False
             self._buzzer_pattern_switched_at = time.monotonic()
+            self._log_buzzer_state(False, "idle")
             return
 
         if manual_state:
             self.buzzer_on()
+            self._log_buzzer_state(True, "manual_on")
         else:
             self.buzzer_off()
+            self._log_buzzer_state(False, "manual_off")
         self._buzzer_pattern_on = manual_state
         self._buzzer_pattern_switched_at = time.monotonic()
 
@@ -404,8 +457,8 @@ class SmartCarController:
         ir_right_blocked = GPIO.input(IR_RIGHT) == GPIO.LOW
         gas_warning = GPIO.input(MQ_SENSOR) == GPIO.LOW
 
-        # logging.info("超声波距离=%s cm", distance if distance is not None else "--")
-        # logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
+        logging.info("超声波距离=%s cm", distance if distance is not None else "--")
+        logging.info("MQ-2 状态=%s GPIO=%s", "告警" if gas_warning else "正常", MQ_SENSOR)
 
         with self._lock:
             self.state.distance_cm = distance
@@ -433,7 +486,7 @@ class SmartCarController:
             self._log_dht_failure("temperature or humidity is None")
             return
         temperature = float(temperature) - 4
-        # logging.info("DHT 温度=%.1f°C 湿度=%.1f%%", float(temperature), float(humidity))
+        logging.info("DHT 温度=%.1f°C 湿度=%.1f%%", float(temperature), float(humidity))
         with self._lock:
             self.state.temperature_c = round(float(temperature), 1)
             self.state.humidity_pct = round(float(humidity), 1)
@@ -481,16 +534,16 @@ class SmartCarController:
 
         if gas_warning:
             self.stop()
-            self._apply_buzzer_state(auto_requested=True)
+            self._apply_buzzer_state(auto_requested=True, reason="gas")
             return
 
-        self._apply_buzzer_state(auto_requested=False)
+        self._apply_buzzer_state(auto_requested=False, reason="auto_idle")
 
         if distance is not None and distance < SAFE_DISTANCE_CM:
             self.stop()
-            self._apply_buzzer_state(auto_requested=True)
+            self._apply_buzzer_state(auto_requested=True, reason="distance")
             self._sleep_interruptible(0.15)
-            self._apply_buzzer_state(auto_requested=False)
+            self._apply_buzzer_state(auto_requested=False, reason="distance_released")
             self.move_backward(AUTO_DRIVE_PWM)
             self._sleep_interruptible(0.2)
             self.stop()
@@ -520,6 +573,180 @@ class SmartCarController:
 
         self.move_forward(AUTO_DRIVE_PWM)
 
+    def _update_navigation_progress(self) -> None:
+        with self._lock:
+            navigation = dict(self.state.navigation)
+            location = dict(self.state.location)
+
+        target_lat = navigation.get("target_latitude")
+        target_lng = navigation.get("target_longitude")
+        car_lat = location.get("latitude")
+        car_lng = location.get("longitude")
+        valid = bool(location.get("valid"))
+
+        if target_lat is None or target_lng is None:
+            return
+
+        if not valid or car_lat is None or car_lng is None:
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "active": True,
+                        "status": "waiting_fix",
+                        "message": "等待小车定位有效后再导航",
+                        "distance_m": None,
+                        "bearing_deg": None,
+                    }
+                )
+            return
+
+        distance = self._distance_meters(car_lat, car_lng, target_lat, target_lng)
+        bearing = self._bearing_degrees(car_lat, car_lng, target_lat, target_lng)
+
+        with self._lock:
+            self.state.navigation.update(
+                {
+                    "distance_m": round(distance, 2),
+                    "bearing_deg": round(bearing, 1),
+                }
+            )
+
+    def _apply_navigation_logic(self) -> bool:
+        with self._lock:
+            navigation = dict(self.state.navigation)
+            location = dict(self.state.location)
+            distance = self.state.distance_cm
+            gas_warning = self.state.gas_warning
+            left_blocked = self.state.ir_left_blocked
+            right_blocked = self.state.ir_right_blocked
+
+        if not navigation.get("active"):
+            return False
+
+        target_lat = navigation.get("target_latitude")
+        target_lng = navigation.get("target_longitude")
+        car_lat = location.get("latitude")
+        car_lng = location.get("longitude")
+        valid = bool(location.get("valid"))
+
+        if target_lat is None or target_lng is None:
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "active": False,
+                        "status": "idle",
+                        "message": "目标点为空，已停止导航",
+                    }
+                )
+            self.stop()
+            return False
+
+        if not valid or car_lat is None or car_lng is None:
+            self.stop()
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "active": True,
+                        "status": "waiting_fix",
+                        "message": "定位无效，无法导航",
+                        "distance_m": None,
+                        "bearing_deg": None,
+                    }
+                )
+            return True
+
+        target_bearing = self._bearing_degrees(car_lat, car_lng, target_lat, target_lng)
+        distance_m = self._distance_meters(car_lat, car_lng, target_lat, target_lng)
+        current_heading = location.get("heading_deg")
+
+        with self._lock:
+            self.state.navigation.update(
+                {
+                    "distance_m": round(distance_m, 2),
+                    "bearing_deg": round(target_bearing, 1),
+                }
+            )
+
+        if gas_warning:
+            self.stop()
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "active": False,
+                        "status": "blocked",
+                        "message": "气体报警，导航已停止",
+                    }
+                )
+            return True
+
+        if distance is not None and distance < SAFE_DISTANCE_CM:
+            self.stop()
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "status": "avoiding",
+                        "message": "前方障碍过近，正在避让",
+                    }
+                )
+            self._apply_auto_logic()
+            return True
+
+        if left_blocked or right_blocked:
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "status": "avoiding",
+                        "message": "红外触发，正在修正路线",
+                    }
+                )
+            self._apply_auto_logic()
+            return True
+
+        if distance_m <= NAVIGATION_REACHED_DISTANCE_M:
+            self.stop()
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "active": False,
+                        "status": "arrived",
+                        "message": "已到达目标点",
+                        "distance_m": round(distance_m, 2),
+                        "bearing_deg": round(target_bearing, 1),
+                    }
+                )
+            return True
+
+        if current_heading is None:
+            self.move_forward(AUTO_DRIVE_PWM)
+            with self._lock:
+                self.state.navigation.update(
+                    {
+                        "status": "navigating",
+                        "message": "缺少航向角，按前进策略逼近目标",
+                    }
+                )
+            return True
+
+        heading_error = self._normalize_angle(target_bearing - current_heading)
+        if heading_error > NAVIGATION_TURN_THRESHOLD_DEG:
+            self.turn_right(NAVIGATION_TURN_PWM)
+            action_message = "右转校正航向"
+        elif heading_error < -NAVIGATION_TURN_THRESHOLD_DEG:
+            self.turn_left(NAVIGATION_TURN_PWM)
+            action_message = "左转校正航向"
+        else:
+            self.move_forward(AUTO_DRIVE_PWM)
+            action_message = "朝目标点前进"
+
+        with self._lock:
+            self.state.navigation.update(
+                {
+                    "status": "navigating",
+                    "message": action_message,
+                }
+            )
+        return True
+
     def _sensor_loop(self) -> None:
         while not self._stop_event.is_set():
             self._read_inputs()
@@ -529,25 +756,25 @@ class SmartCarController:
                 distance = self.state.distance_cm
                 gas_warning = self.state.gas_warning
                 last_heartbeat = self.state.last_heartbeat
+            self._update_navigation_progress()
 
             emergency_active = self._is_emergency_condition(distance, gas_warning)
-
-            if last_heartbeat and time.monotonic() - last_heartbeat > HEARTBEAT_TIMEOUT:
-                # 超过心跳超时时间，认为上位机已掉线，必须停车
-                logging.warning("heartbeat timeout, stopping car")
-                self.stop()
-                with self._lock:
-                    self.state.mode = "manual"
-                self._apply_buzzer_state(auto_requested=True)
-                self._sleep_interruptible(0.05)
-                continue
 
             if gas_warning:
                 self.stop()
 
-            self._apply_buzzer_state(auto_requested=emergency_active)
+            if gas_warning:
+                buzzer_reason = "gas"
+            elif distance is not None and distance < SAFE_DISTANCE_CM:
+                buzzer_reason = "distance"
+            else:
+                buzzer_reason = "manual"
 
-            if mode == "auto" and not gas_warning:
+            self._apply_buzzer_state(auto_requested=emergency_active, reason=buzzer_reason)
+
+            navigation_handled = self._apply_navigation_logic()
+
+            if mode == "auto" and not gas_warning and not navigation_handled:
                 self._apply_auto_logic()
 
             self._sleep_interruptible(SENSOR_INTERVAL)
@@ -574,6 +801,13 @@ class SmartCarController:
                     "data": self._snapshot_location(),
                 }
             )
+            self._send_json(
+                {
+                    "type": "navigation",
+                    "timestamp": int(time.time()),
+                    "data": self._snapshot_navigation(),
+                }
+            )
             self._sleep_interruptible(TELEMETRY_INTERVAL)
 
     def _snapshot_telemetry(self) -> dict:
@@ -595,6 +829,10 @@ class SmartCarController:
         with self._lock:
             return dict(self.state.location)
 
+    def _snapshot_navigation(self) -> dict:
+        with self._lock:
+            return dict(self.state.navigation)
+
     def _set_mode(self, mode: str) -> None:
         if mode not in ("manual", "auto"):
             return
@@ -610,8 +848,39 @@ class SmartCarController:
             self.state.buzzer_manual_override = True
             self.state.buzzer_manual_state = enabled
 
-        self._apply_buzzer_state(auto_requested=False)
+        self._apply_buzzer_state(auto_requested=False, reason="manual_request")
         logging.info("buzzer changed to %s", enabled)
+
+    def _set_navigation_target(self, latitude: float, longitude: float) -> None:
+        with self._lock:
+            self.state.navigation.update(
+                {
+                    "active": True,
+                    "status": "pending",
+                    "message": "已收到导航目标",
+                    "target_latitude": round(float(latitude), 6),
+                    "target_longitude": round(float(longitude), 6),
+                    "distance_m": None,
+                    "bearing_deg": None,
+                }
+            )
+            self.state.mode = "manual"
+        self.stop()
+        logging.info("navigation target set: lat=%s lon=%s", latitude, longitude)
+
+    def _cancel_navigation(self) -> None:
+        with self._lock:
+            self.state.navigation.update(
+                {
+                    "active": False,
+                    "status": "cancelled",
+                    "message": "导航已取消",
+                    "distance_m": None,
+                    "bearing_deg": None,
+                }
+            )
+        self.stop()
+        logging.info("navigation cancelled")
 
     def _log_incoming_message(self, message: dict) -> None:
         msg_type = str(message.get("type", "unknown"))
@@ -630,6 +899,14 @@ class SmartCarController:
             logging.info("buzzer enabled=%s", payload.get("enabled", False))
         elif msg_type == "mode":
             logging.info("mode change requested: %s", payload.get("mode", "manual"))
+        elif msg_type == "navigate_to":
+            logging.info(
+                "navigation target lat=%s lon=%s",
+                payload.get("latitude"),
+                payload.get("longitude"),
+            )
+        elif msg_type == "cancel_navigation":
+            logging.info("navigation cancel requested")
         elif msg_type == "heartbeat":
             pass
             # logging.info("heartbeat client=%s", payload.get("client", "unknown"))
@@ -645,12 +922,28 @@ class SmartCarController:
             self._update_control_state(payload, action)
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
+                navigation_active = bool(self.state.navigation.get("active"))
+            if action != "stop" and navigation_active:
+                self._cancel_navigation()
             if self.state.mode == "manual" or action == "stop":
                 self._apply_manual_action(action)
         elif msg_type == "buzzer":
             self._set_buzzer(bool(payload.get("enabled", False)))
         elif msg_type == "mode":
             self._set_mode(str(payload.get("mode", "manual")))
+        elif msg_type == "navigate_to":
+            latitude = self._safe_float(payload.get("latitude"))
+            longitude = self._safe_float(payload.get("longitude"))
+            if latitude is None or longitude is None:
+                logging.warning("invalid navigation target: %s", payload)
+                return
+            with self._lock:
+                self.state.last_heartbeat = time.monotonic()
+            self._set_navigation_target(latitude, longitude)
+        elif msg_type == "cancel_navigation":
+            with self._lock:
+                self.state.last_heartbeat = time.monotonic()
+            self._cancel_navigation()
         elif msg_type == "heartbeat":
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
@@ -749,6 +1042,21 @@ class SmartCarController:
             except OSError:
                 pass
             self._client_socket = None
+        with self._lock:
+            self.state.last_heartbeat = 0.0
+            self.state.mode = "manual"
+            self.state.buzzer_manual_override = False
+            self.state.buzzer_manual_state = False
+            self.state.navigation.update(
+                {
+                    "active": False,
+                    "status": "cancelled",
+                    "message": "连接已断开，导航已停止",
+                    "distance_m": None,
+                    "bearing_deg": None,
+                }
+            )
+        self._apply_buzzer_state(auto_requested=False)
         self.stop()
 
     def _send_json(self, payload: dict) -> None:
@@ -815,7 +1123,7 @@ class SmartCarController:
                     if location is None:
                         continue
                     # 日志
-                    # logging.info("gps %s", self._format_location_log(location))
+                    logging.info("gps %s", self._format_location_log(location))
                     with self._lock:
                         self.state.location.update(location)
             except Exception as exc:
@@ -925,6 +1233,39 @@ class SmartCarController:
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _normalize_angle(angle: float) -> float:
+        while angle > 180:
+            angle -= 360
+        while angle < -180:
+            angle += 360
+        return angle
+
+    @staticmethod
+    def _distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        radius_m = 6371000.0
+        phi1 = radians(lat1)
+        phi2 = radians(lat2)
+        delta_phi = radians(lat2 - lat1)
+        delta_lambda = radians(lon2 - lon1)
+
+        a = (
+            sin(delta_phi / 2) ** 2
+            + cos(phi1) * cos(phi2) * sin(delta_lambda / 2) ** 2
+        )
+        c = 2 * atan2(a ** 0.5, (1 - a) ** 0.5)
+        return radius_m * c
+
+    @staticmethod
+    def _bearing_degrees(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        phi1 = radians(lat1)
+        phi2 = radians(lat2)
+        delta_lambda = radians(lon2 - lon1)
+        y = sin(delta_lambda) * cos(phi2)
+        x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(delta_lambda)
+        bearing = atan2(y, x)
+        return (bearing * 180.0 / 3.141592653589793 + 360.0) % 360.0
 
 
 def main() -> None:

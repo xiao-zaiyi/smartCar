@@ -5,6 +5,7 @@ import com.august.smartcar.SmartCarApplication
 import com.august.smartcar.model.CarLocation
 import com.august.smartcar.model.CarTelemetry
 import com.august.smartcar.model.ConnectionStatus
+import com.august.smartcar.model.NavigationState
 import com.august.smartcar.model.SmartCarUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -135,6 +136,72 @@ class SmartCarClient {
         sendMessage(
             type = "buzzer",
             data = JSONObject().put("enabled", enabled)
+        )
+    }
+
+    fun sendNavigationTarget(latitude: Double, longitude: Double) {
+        if (_uiState.value.connectionStatus != ConnectionStatus.CONNECTED) {
+            _uiState.update {
+                it.copy(
+                    recentLogs = prependLog(it.recentLogs, "未连接，忽略导航目标")
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                navigation = it.navigation.copy(
+                    active = true,
+                    status = "pending",
+                    message = "已发送导航目标",
+                    targetLatitude = latitude,
+                    targetLongitude = longitude
+                ),
+                recentLogs = prependLog(
+                    it.recentLogs,
+                    "发送导航目标: %.6f, %.6f".format(latitude, longitude)
+                )
+            )
+        }
+
+        sendMessage(
+            type = "navigate_to",
+            data = JSONObject()
+                .put("latitude", latitude)
+                .put("longitude", longitude)
+        )
+    }
+
+    fun cancelNavigation() {
+        if (_uiState.value.connectionStatus != ConnectionStatus.CONNECTED) {
+            _uiState.update {
+                it.copy(
+                    navigation = it.navigation.copy(
+                        active = false,
+                        status = "cancelled",
+                        message = "导航已取消"
+                    ),
+                    recentLogs = prependLog(it.recentLogs, "未连接，本地取消导航状态")
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                navigation = it.navigation.copy(
+                    active = false,
+                    status = "cancelled",
+                    message = "已发送取消导航"
+                ),
+                recentLogs = prependLog(it.recentLogs, "发送取消导航")
+            )
+        }
+
+        sendMessage(
+            type = "cancel_navigation",
+            data = JSONObject()
         )
     }
 
@@ -290,6 +357,23 @@ class SmartCarClient {
                     SmartCarSnapshotStore.saveLocation(SmartCarApplication.instance, location)
                     it.copy(
                         location = location,
+                        lastUpdatedAt = System.currentTimeMillis()
+                    )
+                }
+            }
+
+            "navigation" -> {
+                _uiState.update {
+                    it.copy(
+                        navigation = NavigationState(
+                            active = data.optBoolean("active", false),
+                            status = data.optString("status", "idle"),
+                            message = data.optString("message", "导航状态未知"),
+                            targetLatitude = data.optNumberOrNull("target_latitude"),
+                            targetLongitude = data.optNumberOrNull("target_longitude"),
+                            distanceM = data.optNumberOrNull("distance_m"),
+                            bearingDeg = data.optNumberOrNull("bearing_deg")
+                        ),
                         lastUpdatedAt = System.currentTimeMillis()
                     )
                 }

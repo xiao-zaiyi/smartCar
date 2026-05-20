@@ -1,0 +1,18 @@
+[Unit]
+Description=smartCar controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+WorkingDirectory=/home/admin/smartcar
+ExecStart=/bin/bash /home/admin/smartcar/start_smartcar.sh
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+Environment=AUTO_DRIVE_PWM=40
+Environment=NAVIGATION_TURN_PWM=32
+
+[Install]
+WantedBy=multi-user.target

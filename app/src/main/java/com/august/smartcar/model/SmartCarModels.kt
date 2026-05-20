@@ -31,11 +31,22 @@ data class CarLocation(
     val satellites: Int? = null
 )
 
+data class NavigationState(
+    val active: Boolean = false,
+    val status: String = "idle",
+    val message: String = "未设置目标点",
+    val targetLatitude: Double? = null,
+    val targetLongitude: Double? = null,
+    val distanceM: Double? = null,
+    val bearingDeg: Double? = null
+)
+
 data class SmartCarUiState(
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val connectionMessage: String = "等待连接",
     val telemetry: CarTelemetry = CarTelemetry(),
     val location: CarLocation = CarLocation(),
+    val navigation: NavigationState = NavigationState(),
     val streamUrl: String = "",
     val lastCommand: String = "stop",
     val lastUpdatedAt: Long? = null,
