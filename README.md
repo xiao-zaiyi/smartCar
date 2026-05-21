@@ -27,6 +27,13 @@
 - `hardware/main.py` 直接读取真实硬件数据和北斗串口定位
 - Android App 仅保留真实小车连接、状态显示、地图和视频入口
 
+## 树莓派开机自启
+
+- 树莓派侧在 `/home/admin/smartcar/hardware` 下执行：`sudo ./install_autostart.sh`
+- 开机后会自动拉起控制服务和 `mediamtx` 视频服务
+- 视频由 `mediamtx.service` 提供，RTMP 默认监听 `rtmp://127.0.0.1:1935/stream`
+- 如果你只想手动启动，可直接运行：`./start_smartcar.sh`，视频服务用 `systemctl start mediamtx`
+
 ## 维护约定
 
 - 根目录 `README.md` 只保留项目简介与文档导航

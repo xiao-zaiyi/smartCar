@@ -10,6 +10,8 @@ WorkingDirectory=/home/admin/smartcar
 ExecStart=/bin/bash /home/admin/smartcar/start_smartcar.sh
 Restart=always
 RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
 Environment=PYTHONUNBUFFERED=1
 Environment=AUTO_DRIVE_PWM=40
 Environment=NAVIGATION_TURN_PWM=32

@@ -51,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -61,7 +62,9 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.rtmp.RtmpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.ui.PlayerView
 import com.august.smartcar.initAmapSdk
@@ -86,8 +89,9 @@ fun SmartCarApp(client: SmartCarClient) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var carAddress by rememberSaveable { mutableStateOf("192.168.31.153:8001") }
     var streamUrl by rememberSaveable {
-        mutableStateOf("rtsp://192.168.31.153:8554/stream")
+        mutableStateOf("rtmp://192.168.31.153:1935/stream")
     }
+    var streamRotation by rememberSaveable { mutableIntStateOf(0) }
     var amapApiKey by rememberSaveable { mutableStateOf(resolveAmapApiKey(context)) }
 
     Box(
@@ -134,6 +138,7 @@ fun SmartCarApp(client: SmartCarClient) {
                         0 -> ControlPage(
                             uiState = uiState,
                             streamUrl = uiState.streamUrl.ifBlank { streamUrl },
+                            streamRotation = streamRotation,
                             onModeChange = client::sendMode,
                             onBuzzerChange = client::sendBuzzer,
                             onCommand = { client.sendControl(it.toPayload()) },
@@ -159,9 +164,11 @@ fun SmartCarApp(client: SmartCarClient) {
                                 uiState = uiState,
                                 carAddress = carAddress,
                                 streamUrl = streamUrl,
+                                streamRotation = streamRotation,
                                 amapApiKey = amapApiKey,
                                 onCarAddressChange = { carAddress = it },
                                 onStreamUrlChange = { streamUrl = it },
+                                onStreamRotationChange = { streamRotation = it },
                                 onAmapApiKeyChange = { amapApiKey = it },
                                 onSaveStreamUrl = { client.updateStreamUrl(streamUrl) },
                                 onSaveAmapApiKey = {
@@ -292,9 +299,11 @@ private fun SettingsPanel(
     uiState: SmartCarUiState,
     carAddress: String,
     streamUrl: String,
+    streamRotation: Int,
     amapApiKey: String,
     onCarAddressChange: (String) -> Unit,
     onStreamUrlChange: (String) -> Unit,
+    onStreamRotationChange: (Int) -> Unit,
     onAmapApiKeyChange: (String) -> Unit,
     onSaveStreamUrl: () -> Unit,
     onSaveAmapApiKey: () -> Unit
@@ -333,6 +342,24 @@ private fun SettingsPanel(
                 onValueChange = onStreamUrlChange,
                 modifier = Modifier.fillMaxWidth()
             )
+            Text(
+                text = "画面方向",
+                color = Color(0xFF93A6B9),
+                style = MaterialTheme.typography.bodySmall
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(0, 180).forEach { rotation ->
+                    TinyToggleChip(
+                        text = if (rotation == 0) "正常" else "倒置",
+                        active = streamRotation == rotation,
+                        onClick = { onStreamRotationChange(rotation) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
             CompactInput(
                 value = amapApiKey,
                 label = "高德 Key",
@@ -359,6 +386,7 @@ private fun SettingsPanel(
 private fun ControlPage(
     uiState: SmartCarUiState,
     streamUrl: String,
+    streamRotation: Int,
     onModeChange: (String) -> Unit,
     onBuzzerChange: (Boolean) -> Unit,
     onCommand: (ControlCommand) -> Unit,
@@ -377,6 +405,7 @@ private fun ControlPage(
 
         StreamPlayerCard(
             streamUrl = streamUrl,
+            rotationDegrees = streamRotation,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -655,9 +684,13 @@ private fun SafetyPanel(
 }
 
 @Composable
-private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
+private fun StreamPlayerCard(
+    streamUrl: String,
+    rotationDegrees: Int,
+    modifier: Modifier = Modifier
+) {
     var expanded by rememberSaveable { mutableStateOf(true) }
-
+    val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(24.dp),
@@ -697,27 +730,41 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                 EmptyVideoCard(text = "请先在设置里保存视频地址")
             } else {
                 val context = LocalContext.current
+                val streamUri = remember(streamUrl) { Uri.parse(streamUrl) }
                 var playerState by remember(streamUrl) { mutableIntStateOf(Player.STATE_IDLE) }
                 var playerError by remember(streamUrl) { mutableStateOf<String?>(null) }
                 var isPlaying by remember(streamUrl) { mutableStateOf(true) }
                 var playbackStopped by remember(streamUrl) { mutableStateOf(false) }
-                val rtspPlayer = remember(streamUrl) {
-                    val mediaItem = MediaItem.fromUri(Uri.parse(streamUrl))
-                    val mediaSource = RtspMediaSource.Factory()
-                        .setForceUseRtpTcp(true)
-                        .createMediaSource(mediaItem)
+                val streamPlayer = remember(streamUrl) {
+                    runCatching {
+                        val mediaItem = MediaItem.fromUri(streamUri)
+                        val mediaSource = when (streamUri.scheme?.lowercase()) {
+                            "rtmp" -> ProgressiveMediaSource.Factory(RtmpDataSource.Factory())
+                                .createMediaSource(mediaItem)
+                            "rtsp" -> RtspMediaSource.Factory()
+                                .setForceUseRtpTcp(true)
+                                .createMediaSource(mediaItem)
+                            else -> throw IllegalArgumentException("不支持的视频协议: ${streamUri.scheme}")
+                        }
 
-                    ExoPlayer.Builder(context).build().apply {
-                        playWhenReady = true
-                        volume = 1f
-                        setMediaSource(mediaSource)
-                        prepare()
-                        play()
+                        ExoPlayer.Builder(context).build().apply {
+                            playWhenReady = true
+                            volume = 1f
+                            setMediaSource(mediaSource)
+                            prepare()
+                            play()
+                        }
+                    }.getOrElse { error ->
+                        playerError = error.message ?: "播放初始化失败"
+                        null
                     }
                 }
 
                 // 播放器跟随地址重建，避免切换地址后仍占用旧连接。
-                DisposableEffect(rtspPlayer) {
+                DisposableEffect(streamPlayer) {
+                    if (streamPlayer == null) {
+                        onDispose { }
+                    } else {
                     val listener = object : Player.Listener {
                         override fun onPlaybackStateChanged(state: Int) {
                             playerState = state
@@ -732,10 +779,11 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                         }
                     }
 
-                    rtspPlayer.addListener(listener)
-                    onDispose {
-                        rtspPlayer.removeListener(listener)
-                        rtspPlayer.release()
+                        streamPlayer.addListener(listener)
+                        onDispose {
+                            streamPlayer.removeListener(listener)
+                            streamPlayer.release()
+                        }
                     }
                 }
 
@@ -748,14 +796,14 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                         active = isPlaying,
                         onClick = {
                             if (isPlaying) {
-                                rtspPlayer.pause()
+                                streamPlayer?.pause()
                             } else {
                                 if (playbackStopped || playerState == Player.STATE_IDLE) {
-                                    rtspPlayer.prepare()
+                                    streamPlayer?.prepare()
                                     playbackStopped = false
                                 }
                                 playerError = null
-                                rtspPlayer.play()
+                                streamPlayer?.play()
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -766,19 +814,21 @@ private fun StreamPlayerCard(streamUrl: String, modifier: Modifier = Modifier) {
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f),
+                            .aspectRatio(16f / 9f)
+                            .graphicsLayer(rotationZ = normalizedRotation.toFloat()),
                         factory = {
                             PlayerView(it).apply {
                                 useController = false
-                                player = rtspPlayer
+                                player = streamPlayer
                             }
                         },
                         update = { view ->
-                            view.player = rtspPlayer
+                            view.player = streamPlayer
                         }
                     )
 
                     val overlayText = when {
+                        streamPlayer == null -> playerError ?: "不支持的视频协议"
                         playerError != null -> playerError
                         playerState == Player.STATE_BUFFERING -> "视频连接中..."
                         playerState == Player.STATE_IDLE -> "准备播放..."

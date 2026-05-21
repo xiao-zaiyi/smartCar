@@ -61,7 +61,7 @@ class SmartCarClient {
         _uiState.update {
             it.copy(
                 streamUrl = streamUrl.trim(),
-                recentLogs = prependLog(it.recentLogs, "RTSP 地址已更新")
+                recentLogs = prependLog(it.recentLogs, "RTMP 地址已更新")
             )
         }
     }
