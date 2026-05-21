@@ -13,12 +13,12 @@ import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.amap.api.maps.AMap
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapView
-import com.amap.api.maps.MapsInitializer
 import com.amap.api.maps.model.BitmapDescriptorFactory
 import com.amap.api.maps.model.LatLng
 import com.amap.api.maps.model.MarkerOptions
@@ -46,6 +46,8 @@ class MapActivity : ComponentActivity() {
     private lateinit var mapView: MapView
     private var map: AMap? = null
     private var activityAlive = false
+    private var mapReleased = false
+    private var closing = false
     private lateinit var phoneLocationText: TextView
     private lateinit var carLocationText: TextView
     private lateinit var routePlanText: TextView
@@ -63,7 +65,6 @@ class MapActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_map)
 
-        MapsInitializer.setTextureDestroyedRender(true)
         mapView = findViewById(R.id.mapView)
         phoneLocationText = findViewById(R.id.phoneLocationText)
         carLocationText = findViewById(R.id.carLocationText)
@@ -98,6 +99,11 @@ class MapActivity : ComponentActivity() {
         findViewById<Button>(R.id.backButton).setOnClickListener {
             safeFinish()
         }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                safeFinish()
+            }
+        })
         findViewById<Button>(R.id.focusPhoneButton).setOnClickListener {
             lastFocusMode = FOCUS_PHONE
             shouldRecenterCamera = true
@@ -138,6 +144,7 @@ class MapActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (mapReleased || closing) return
         activityAlive = true
         mapView.onResume()
         mainHandler.post(refreshRunnable)
@@ -146,26 +153,29 @@ class MapActivity : ComponentActivity() {
     override fun onPause() {
         activityAlive = false
         mainHandler.removeCallbacksAndMessages(null)
-        mapView.onPause()
+        if (!mapReleased) {
+            runCatching { mapView.onPause() }
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
-        activityAlive = false
-        mainHandler.removeCallbacksAndMessages(null)
-        map = null
-        mapView.onDestroy()
+        releaseMap()
         super.onDestroy()
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        mapView.onLowMemory()
+        if (!mapReleased) {
+            mapView.onLowMemory()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        mapView.onSaveInstanceState(outState)
+        if (!mapReleased) {
+            mapView.onSaveInstanceState(outState)
+        }
     }
 
     private fun refreshMapSnapshot() {
@@ -423,9 +433,22 @@ class MapActivity : ComponentActivity() {
     }
 
     private fun safeFinish() {
+        if (closing) return
+        closing = true
+        releaseMap()
+        finish()
+    }
+
+    private fun releaseMap() {
+        if (mapReleased) return
+        mapReleased = true
         activityAlive = false
         mainHandler.removeCallbacksAndMessages(null)
-        finish()
+        map = null
+        if (::mapView.isInitialized) {
+            runCatching { mapView.onPause() }
+            runCatching { mapView.onDestroy() }
+        }
     }
 
     companion object {
