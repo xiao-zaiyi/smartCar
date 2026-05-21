@@ -2,6 +2,7 @@ package com.august.smartcar.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.view.LayoutInflater
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -51,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -67,6 +67,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.ui.PlayerView
+import com.august.smartcar.R
 import com.august.smartcar.initAmapSdk
 import com.august.smartcar.MapActivity
 import com.august.smartcar.model.CarLocation
@@ -814,17 +815,25 @@ private fun StreamPlayerCard(
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
-                            .graphicsLayer(rotationZ = normalizedRotation.toFloat()),
+                            .aspectRatio(16f / 9f),
                         factory = {
-                            PlayerView(it).apply {
-                                useController = false
-                                player = streamPlayer
-                            }
+                            LayoutInflater.from(it)
+                                .inflate(R.layout.view_stream_player, null, false)
+                                .apply {
+                                    findViewById<PlayerView>(R.id.streamPlayerView).apply {
+                                        useController = false
+                                        player = streamPlayer
+                                        rotation = normalizedRotation.toFloat()
+                                    }
+                                }
                         },
                         update = { view ->
-                            view.player = streamPlayer
-                        }
+                            view.findViewById<PlayerView>(R.id.streamPlayerView).apply {
+                                useController = false
+                                player = streamPlayer
+                                rotation = normalizedRotation.toFloat()
+                            }
+                        },
                     )
 
                     val overlayText = when {
