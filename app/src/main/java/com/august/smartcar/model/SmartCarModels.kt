@@ -21,7 +21,7 @@ data class CarTelemetry(
 )
 
 data class CarLocation(
-    val source: String = "ATK1218-BD",
+    val source: String = "GPS-NEO",
     val valid: Boolean = false,
     val latitude: Double? = null,
     val longitude: Double? = null,

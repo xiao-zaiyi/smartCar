@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
@@ -60,6 +61,15 @@ class MapActivity : ComponentActivity() {
     private var selectedTargetPoint: LatLng? = null
     private var plannedRouteActive = false
     private var shouldRecenterCamera = true
+    private var locationManager: LocationManager? = null
+    private val phoneLocationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            if (!activityAlive || closing || mapReleased) return
+            latestPhoneLocation = LatLng(location.latitude, location.longitude)
+            shouldRecenterCamera = true
+            renderMap()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,12 +157,14 @@ class MapActivity : ComponentActivity() {
         if (mapReleased || closing) return
         activityAlive = true
         mapView.onResume()
+        registerPhoneLocationUpdates()
         mainHandler.post(refreshRunnable)
     }
 
     override fun onPause() {
         activityAlive = false
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterPhoneLocationUpdates()
         if (!mapReleased) {
             runCatching { mapView.onPause() }
         }
@@ -236,7 +248,7 @@ class MapActivity : ComponentActivity() {
                     .width(12f)
                     .color(android.graphics.Color.argb(210, 64, 210, 255))
             )
-            routePlanText.text = "路径规划：已生成 ${routePoints.size - 1} 段路线"
+            routePlanText.text = "路径规划：已生成起点到目标点的直线路径"
         } else if (phoneLatLng != null && carLatLng != null) {
             activeMap.addPolyline(
                 PolylineOptions()
@@ -348,8 +360,59 @@ class MapActivity : ComponentActivity() {
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION
                 ),
-                1001
+                LOCATION_PERMISSION_REQUEST_CODE
             )
+        } else {
+            registerPhoneLocationUpdates()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCATION_PERMISSION_REQUEST_CODE) return
+        if (grantResults.any { it == PackageManager.PERMISSION_GRANTED }) {
+            registerPhoneLocationUpdates()
+            refreshMapSnapshot()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerPhoneLocationUpdates() {
+        val fineGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarseGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!fineGranted && !coarseGranted) return
+
+        val manager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+        locationManager = manager
+        val providers = buildList {
+            if (runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            if (runCatching { manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.NETWORK_PROVIDER)
+            }
+        }
+
+        providers.forEach { provider ->
+            runCatching {
+                manager.requestLocationUpdates(provider, 1000L, 0.5f, phoneLocationListener, Looper.getMainLooper())
+            }
+        }
+    }
+
+    private fun unregisterPhoneLocationUpdates() {
+        locationManager?.let { manager ->
+            runCatching { manager.removeUpdates(phoneLocationListener) }
         }
     }
 
@@ -399,11 +462,7 @@ class MapActivity : ComponentActivity() {
 
     private fun buildPlannedRoute(carLatLng: LatLng?, targetLatLng: LatLng?): List<LatLng> {
         if (carLatLng == null || targetLatLng == null) return emptyList()
-        return listOf(
-            carLatLng,
-            LatLng(carLatLng.latitude, targetLatLng.longitude),
-            targetLatLng
-        )
+        return listOf(carLatLng, targetLatLng)
     }
 
     private fun LatLng?.toDisplayText(): String {
@@ -444,6 +503,7 @@ class MapActivity : ComponentActivity() {
         mapReleased = true
         activityAlive = false
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterPhoneLocationUpdates()
         map = null
         if (::mapView.isInitialized) {
             runCatching { mapView.onPause() }
@@ -455,6 +515,7 @@ class MapActivity : ComponentActivity() {
         private const val FOCUS_AUTO = 0
         private const val FOCUS_PHONE = 1
         private const val FOCUS_CAR = 2
+        private const val LOCATION_PERMISSION_REQUEST_CODE = 1001
 
         private fun distanceMeters(from: LatLng?, to: LatLng?): Double? {
             if (from == null || to == null) return null

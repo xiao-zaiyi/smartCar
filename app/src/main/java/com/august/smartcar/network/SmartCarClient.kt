@@ -345,7 +345,7 @@ class SmartCarClient {
             "location" -> {
                 _uiState.update {
                     val location = CarLocation(
-                            source = data.optString("source", "ATK1218-BD"),
+                            source = data.optString("source", "GPS-NEO"),
                             valid = data.optBoolean("valid", false),
                             latitude = data.optNumberOrNull("latitude"),
                             longitude = data.optNumberOrNull("longitude"),

@@ -115,8 +115,22 @@ NAVIGATION_REACHED_DISTANCE_M = 2.5
 LEFT_MOTOR_REVERSED = True
 # 右侧电机方向是否整体取反，用于适配减速箱朝向或接线反向
 RIGHT_MOTOR_REVERSED = True
-# 北斗模块串口波特率
-GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "38400"))
+# GPS/北斗模块串口波特率，NEO 系列常见默认值为 9600
+GPS_BAUDRATE = int(os.environ.get("GPS_BAUDRATE", "9600"))
+# 定位模块名称，默认按 NEO GPS 显示，可通过环境变量覆盖
+GPS_SOURCE = os.environ.get("GPS_SOURCE", "GPS-NEO").strip() or "GPS-NEO"
+# 静止时小于该速度视为未移动，用于抑制 GPS 抖动
+GPS_STATIONARY_SPEED_MPS = float(os.environ.get("GPS_STATIONARY_SPEED_MPS", "0.8"))
+# 静止时小于该距离的跳动直接忽略，单位米
+GPS_STATIONARY_JITTER_METERS = float(os.environ.get("GPS_STATIONARY_JITTER_METERS", "3.0"))
+# 发生真实位移后，对位置做低通平滑，避免点位一跳一跳
+GPS_POSITION_SMOOTHING_ALPHA = float(os.environ.get("GPS_POSITION_SMOOTHING_ALPHA", "0.35"))
+# 小于该位移时启用平滑，超过后直接跟随，单位米
+GPS_POSITION_SMOOTHING_MAX_METERS = float(os.environ.get("GPS_POSITION_SMOOTHING_MAX_METERS", "15.0"))
+# 刚设置导航目标后的保护时间，避免残留手动控制消息立刻把导航取消
+NAVIGATION_MANUAL_INTERRUPT_GRACE_SECONDS = float(
+    os.environ.get("NAVIGATION_MANUAL_INTERRUPT_GRACE_SECONDS", "1.0")
+)
 # 按优先级尝试打开的 GPS 串口设备列表
 GPS_PORTS = (
     os.environ.get("GPS_PORT", "").strip(),
@@ -170,7 +184,7 @@ class CarState:
     )
     location: dict = field(
         default_factory=lambda: {
-            "source": "ATK1218-BD",
+            "source": GPS_SOURCE,
             "valid": False,
             "latitude": None,
             "longitude": None,
@@ -191,6 +205,7 @@ class SmartCarController:
         self._client_lock = threading.Lock()
         self._gps_lock = threading.Lock()
         self._gps_handle = None
+        self._navigation_started_at = 0.0
         self._dht_sensor = self._resolve_dht_sensor()
         self._buzzer_pattern_on = False
         self._buzzer_pattern_switched_at = time.monotonic()
@@ -865,6 +880,7 @@ class SmartCarController:
                 }
             )
             self.state.mode = "manual"
+            self._navigation_started_at = time.monotonic()
         self.stop()
         logging.info("navigation target set: lat=%s lon=%s", latitude, longitude)
 
@@ -879,6 +895,7 @@ class SmartCarController:
                     "bearing_deg": None,
                 }
             )
+            self._navigation_started_at = 0.0
         self.stop()
         logging.info("navigation cancelled")
 
@@ -919,11 +936,17 @@ class SmartCarController:
 
         if msg_type == "control":
             action = str(payload.get("action", "stop"))
+            pwm = self._clamp_pwm(payload.get("pwm"), default_value=0)
             self._update_control_state(payload, action)
             with self._lock:
                 self.state.last_heartbeat = time.monotonic()
                 navigation_active = bool(self.state.navigation.get("active"))
-            if action != "stop" and navigation_active:
+                navigation_started_at = self._navigation_started_at
+            manual_interrupt_allowed = (
+                time.monotonic() - navigation_started_at
+                >= NAVIGATION_MANUAL_INTERRUPT_GRACE_SECONDS
+            )
+            if action != "stop" and pwm > 0 and navigation_active and manual_interrupt_allowed:
                 self._cancel_navigation()
             if self.state.mode == "manual" or action == "stop":
                 self._apply_manual_action(action)
@@ -1122,6 +1145,7 @@ class SmartCarController:
                     location = self._parse_nmea(raw)
                     if location is None:
                         continue
+                    location = self._merge_location(location)
                     # 日志
                     logging.info("gps %s", self._format_location_log(location))
                     with self._lock:
@@ -1138,7 +1162,7 @@ class SmartCarController:
                     pass
 
     def _parse_nmea(self, sentence: str) -> Optional[dict]:
-        # 北斗模块通常输出 NMEA 语句，优先解析 RMC 和 GGA
+        # GPS/北斗模块通常输出 NMEA 语句，优先解析 RMC 和 GGA
         cleaned = sentence.strip()
         if "*" in cleaned:
             cleaned = cleaned.split("*", 1)[0]
@@ -1184,6 +1208,41 @@ class SmartCarController:
             }
 
         return None
+
+    def _merge_location(self, update: dict) -> dict:
+        with self._lock:
+            previous = dict(self.state.location)
+
+        merged = dict(previous)
+        merged.update(update)
+
+        prev_lat = previous.get("latitude")
+        prev_lng = previous.get("longitude")
+        new_lat = merged.get("latitude")
+        new_lng = merged.get("longitude")
+        prev_valid = bool(previous.get("valid")) and prev_lat is not None and prev_lng is not None
+        new_valid = bool(merged.get("valid")) and new_lat is not None and new_lng is not None
+
+        if not prev_valid or not new_valid:
+            return merged
+
+        distance = self._distance_meters(prev_lat, prev_lng, new_lat, new_lng)
+        speed_mps = merged.get("speed_mps")
+        stationary = speed_mps is None or speed_mps <= GPS_STATIONARY_SPEED_MPS
+
+        if stationary and distance <= GPS_STATIONARY_JITTER_METERS:
+            merged["latitude"] = prev_lat
+            merged["longitude"] = prev_lng
+            if previous.get("heading_deg") is not None:
+                merged["heading_deg"] = previous.get("heading_deg")
+            return merged
+
+        if distance <= GPS_POSITION_SMOOTHING_MAX_METERS:
+            alpha = max(0.0, min(1.0, GPS_POSITION_SMOOTHING_ALPHA))
+            merged["latitude"] = round(prev_lat + (new_lat - prev_lat) * alpha, 6)
+            merged["longitude"] = round(prev_lng + (new_lng - prev_lng) * alpha, 6)
+
+        return merged
 
     def _format_location_log(self, location: dict) -> str:
         valid = "有效" if location.get("valid") else "无效"
