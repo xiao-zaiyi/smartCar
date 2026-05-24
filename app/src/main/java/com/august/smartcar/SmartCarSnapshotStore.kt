@@ -49,7 +49,7 @@ object SmartCarSnapshotStore {
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return CarLocation()
 
         return CarLocation(
-            source = json.optString("source", "ATK1218-BD"),
+            source = json.optString("source", "GPS-NEO"),
             valid = json.optBoolean("valid", false),
             latitude = json.optNumberOrNull("latitude"),
             longitude = json.optNumberOrNull("longitude"),
@@ -66,7 +66,7 @@ object SmartCarSnapshotStore {
 
     fun loadLocationFromIntent(intent: Intent): CarLocation {
         return CarLocation(
-            source = intent.getStringExtra("source").orEmpty().ifBlank { "ATK1218-BD" },
+            source = intent.getStringExtra("source").orEmpty().ifBlank { "GPS-NEO" },
             valid = intent.getBooleanExtra("valid", false),
             latitude = intent.getDoubleExtra("latitude", Double.NaN).takeUnless { it.isNaN() },
             longitude = intent.getDoubleExtra("longitude", Double.NaN).takeUnless { it.isNaN() },
