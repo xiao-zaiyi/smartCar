@@ -106,11 +106,11 @@ DEFAULT_MANUAL_PWM = 70
 # 自动避障/自动巡航默认前进速度，可通过环境变量覆盖
 AUTO_DRIVE_PWM = int(os.environ.get("AUTO_DRIVE_PWM", "30"))
 # 自动导航修正方向时的默认转向速度，可通过环境变量覆盖
-NAVIGATION_TURN_PWM = int(os.environ.get("NAVIGATION_TURN_PWM", "30"))
+NAVIGATION_TURN_PWM = int(os.environ.get("NAVIGATION_TURN_PWM", "40"))
 # 导航时允许的航向误差，超过该角度才执行转向修正
 NAVIGATION_TURN_THRESHOLD_DEG = 18.0
 # 导航到目标点的判定半径，进入该范围就视为到达
-NAVIGATION_REACHED_DISTANCE_M = 2.5
+NAVIGATION_REACHED_DISTANCE_M = 1.5
 # 左侧电机方向是否整体取反，用于适配减速箱朝向或接线反向
 LEFT_MOTOR_REVERSED = True
 # 右侧电机方向是否整体取反，用于适配减速箱朝向或接线反向
@@ -122,7 +122,7 @@ GPS_SOURCE = os.environ.get("GPS_SOURCE", "GPS-NEO").strip() or "GPS-NEO"
 # 静止时小于该速度视为未移动，用于抑制 GPS 抖动
 GPS_STATIONARY_SPEED_MPS = float(os.environ.get("GPS_STATIONARY_SPEED_MPS", "0.8"))
 # 静止时小于该距离的跳动直接忽略，单位米
-GPS_STATIONARY_JITTER_METERS = float(os.environ.get("GPS_STATIONARY_JITTER_METERS", "3.0"))
+GPS_STATIONARY_JITTER_METERS = float(os.environ.get("GPS_STATIONARY_JITTER_METERS", "1.0"))
 # 发生真实位移后，对位置做低通平滑，避免点位一跳一跳
 GPS_POSITION_SMOOTHING_ALPHA = float(os.environ.get("GPS_POSITION_SMOOTHING_ALPHA", "0.35"))
 # 小于该位移时启用平滑，超过后直接跟随，单位米
@@ -435,10 +435,17 @@ class SmartCarController:
         self._buzzer_pattern_switched_at = time.monotonic()
 
     @staticmethod
-    def _is_emergency_condition(distance: Optional[float], gas_warning: bool) -> bool:
+    def _is_emergency_condition(
+        distance: Optional[float],
+        gas_warning: bool,
+        left_blocked: bool,
+        right_blocked: bool,
+    ) -> bool:
         if gas_warning:
             return True
         if distance is not None and distance < SAFE_DISTANCE_CM:
+            return True
+        if left_blocked and right_blocked:
             return True
         return False
 
@@ -770,10 +777,17 @@ class SmartCarController:
                 mode = self.state.mode
                 distance = self.state.distance_cm
                 gas_warning = self.state.gas_warning
+                left_blocked = self.state.ir_left_blocked
+                right_blocked = self.state.ir_right_blocked
                 last_heartbeat = self.state.last_heartbeat
             self._update_navigation_progress()
 
-            emergency_active = self._is_emergency_condition(distance, gas_warning)
+            emergency_active = self._is_emergency_condition(
+                distance,
+                gas_warning,
+                left_blocked,
+                right_blocked,
+            )
 
             if gas_warning:
                 self.stop()
@@ -782,6 +796,8 @@ class SmartCarController:
                 buzzer_reason = "gas"
             elif distance is not None and distance < SAFE_DISTANCE_CM:
                 buzzer_reason = "distance"
+            elif left_blocked and right_blocked:
+                buzzer_reason = "infrared_both"
             else:
                 buzzer_reason = "manual"
 

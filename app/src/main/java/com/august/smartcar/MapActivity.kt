@@ -26,9 +26,13 @@ import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.PolylineOptions
 import com.august.smartcar.model.CarLocation
 import com.august.smartcar.model.NavigationState
+import com.august.smartcar.model.CarTelemetry
 import java.util.Locale
+import java.util.PriorityQueue
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class MapActivity : ComponentActivity() {
@@ -57,6 +61,7 @@ class MapActivity : ComponentActivity() {
 
     private var latestPhoneLocation: LatLng? = null
     private var latestCarLocation: CarLocation = CarLocation()
+    private var latestTelemetry: CarTelemetry = CarTelemetry()
     private var latestNavigationState: NavigationState = NavigationState()
     private var selectedTargetPoint: LatLng? = null
     private var plannedRouteActive = false
@@ -194,6 +199,7 @@ class MapActivity : ComponentActivity() {
         if (!activityAlive || isFinishing || isDestroyed) return
         latestCarLocation = SmartCarSnapshotStore.loadLocation(this)
         latestPhoneLocation = resolvePhoneLocation()
+        latestTelemetry = client.uiState.value.telemetry
         latestNavigationState = client.uiState.value.navigation
 
         if (selectedTargetPoint == null && latestNavigationState.active) {
@@ -208,7 +214,7 @@ class MapActivity : ComponentActivity() {
         val phoneLatLng = latestPhoneLocation
         val carLatLng = latestCarLocation.toLatLng()
         val targetLatLng = selectedTargetPoint ?: latestNavigationState.toTargetLatLng()
-        val routePoints = buildPlannedRoute(carLatLng, targetLatLng)
+        val routePoints = buildPlannedRoute(carLatLng, targetLatLng, latestTelemetry, latestCarLocation)
 
         activeMap.clear()
 
@@ -248,7 +254,11 @@ class MapActivity : ComponentActivity() {
                     .width(12f)
                     .color(android.graphics.Color.argb(210, 64, 210, 255))
             )
-            routePlanText.text = "路径规划：已生成起点到目标点的直线路径"
+            routePlanText.text = if (routePoints.size > 2) {
+                "路径规划：局部 A* 已生成 ${routePoints.size - 1} 段路径"
+            } else {
+                "路径规划：局部 A* 已生成直达路径"
+            }
         } else if (phoneLatLng != null && carLatLng != null) {
             activeMap.addPolyline(
                 PolylineOptions()
@@ -460,9 +470,14 @@ class MapActivity : ComponentActivity() {
         return LatLng(lat, lng)
     }
 
-    private fun buildPlannedRoute(carLatLng: LatLng?, targetLatLng: LatLng?): List<LatLng> {
+    private fun buildPlannedRoute(
+        carLatLng: LatLng?,
+        targetLatLng: LatLng?,
+        telemetry: CarTelemetry,
+        carLocation: CarLocation
+    ): List<LatLng> {
         if (carLatLng == null || targetLatLng == null) return emptyList()
-        return listOf(carLatLng, targetLatLng)
+        return runAStarRoute(carLatLng, targetLatLng, telemetry, carLocation)
     }
 
     private fun LatLng?.toDisplayText(): String {
@@ -516,6 +531,9 @@ class MapActivity : ComponentActivity() {
         private const val FOCUS_PHONE = 1
         private const val FOCUS_CAR = 2
         private const val LOCATION_PERMISSION_REQUEST_CODE = 1001
+        private const val A_STAR_GRID_SIZE = 25
+        private const val A_STAR_METERS_PER_CELL = 1.5
+        private const val A_STAR_MAX_EXPANSIONS = 2500
 
         private fun distanceMeters(from: LatLng?, to: LatLng?): Double? {
             if (from == null || to == null) return null
@@ -543,5 +561,135 @@ class MapActivity : ComponentActivity() {
             val bearing = Math.toDegrees(atan2(y, x))
             return (bearing + 360.0) % 360.0
         }
+
+        private fun runAStarRoute(
+            start: LatLng,
+            goal: LatLng,
+            telemetry: CarTelemetry,
+            carLocation: CarLocation
+        ): List<LatLng> {
+            val latScale = 111320.0
+            val lngScale = 111320.0 * kotlin.math.abs(cos(Math.toRadians(start.latitude))).coerceAtLeast(0.000001)
+            val goalX = ((goal.longitude - start.longitude) * lngScale / A_STAR_METERS_PER_CELL).roundToInt()
+            val goalY = ((goal.latitude - start.latitude) * latScale / A_STAR_METERS_PER_CELL).roundToInt()
+            if (abs(goalX) > A_STAR_GRID_SIZE || abs(goalY) > A_STAR_GRID_SIZE) {
+                return listOf(start, goal)
+            }
+
+            val blocked = buildObstacleCells(telemetry, carLocation)
+            val startNode = GridNode(0, 0)
+            val goalNode = GridNode(goalX, goalY)
+            val frontier = PriorityQueue(compareBy<SearchNode> { it.fScore }.thenBy { it.gScore })
+            val cameFrom = mutableMapOf<GridNode, GridNode>()
+            val gScore = mutableMapOf(startNode to 0.0)
+            frontier.add(SearchNode(startNode, 0.0, heuristic(startNode, goalNode)))
+            var expansions = 0
+
+            while (frontier.isNotEmpty() && expansions < A_STAR_MAX_EXPANSIONS) {
+                expansions++
+                val current = frontier.poll().node
+                if (current == goalNode) {
+                    return reconstructPath(cameFrom, current).map { node ->
+                        LatLng(
+                            start.latitude + (node.y * A_STAR_METERS_PER_CELL) / latScale,
+                            start.longitude + (node.x * A_STAR_METERS_PER_CELL) / lngScale
+                        )
+                    }
+                }
+
+                neighborsOf(current).forEach { neighbor, stepCost ->
+                    if (neighbor in blocked) return@forEach
+                    if (abs(neighbor.x) > A_STAR_GRID_SIZE || abs(neighbor.y) > A_STAR_GRID_SIZE) return@forEach
+
+                    val tentativeG = (gScore[current] ?: Double.POSITIVE_INFINITY) + stepCost
+                    if (tentativeG < (gScore[neighbor] ?: Double.POSITIVE_INFINITY)) {
+                        cameFrom[neighbor] = current
+                        gScore[neighbor] = tentativeG
+                        frontier.add(SearchNode(neighbor, tentativeG, tentativeG + heuristic(neighbor, goalNode)))
+                    }
+                }
+            }
+
+            return listOf(start, goal)
+        }
+
+        private fun buildObstacleCells(
+            telemetry: CarTelemetry,
+            carLocation: CarLocation
+        ): Set<GridNode> {
+            val blocked = mutableSetOf<GridNode>()
+            val headingDeg = carLocation.headingDeg ?: 0.0
+            val headingRad = Math.toRadians(headingDeg)
+            val forwardX = sin(headingRad)
+            val forwardY = cos(headingRad)
+            val rightX = cos(headingRad)
+            val rightY = -sin(headingRad)
+
+            fun addObstacle(centerForwardMeters: Double, centerRightMeters: Double, radiusCells: Int) {
+                val centerX = ((forwardX * centerForwardMeters + rightX * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
+                val centerY = ((forwardY * centerForwardMeters + rightY * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
+                for (dx in -radiusCells..radiusCells) {
+                    for (dy in -radiusCells..radiusCells) {
+                        if (dx * dx + dy * dy <= radiusCells * radiusCells) {
+                            blocked.add(GridNode(centerX + dx, centerY + dy))
+                        }
+                    }
+                }
+            }
+
+            val distance = telemetry.distanceCm?.toDouble()?.div(100.0)
+            if (distance != null && distance > 0.0 && distance <= 4.0) {
+                addObstacle(distance, 0.0, 2)
+            }
+            if (telemetry.irLeftBlocked) {
+                addObstacle(1.2, -0.9, 2)
+            }
+            if (telemetry.irRightBlocked) {
+                addObstacle(1.2, 0.9, 2)
+            }
+
+            return blocked
+        }
+
+        private fun neighborsOf(node: GridNode): List<Pair<GridNode, Double>> {
+            return listOf(
+                GridNode(node.x + 1, node.y) to 1.0,
+                GridNode(node.x - 1, node.y) to 1.0,
+                GridNode(node.x, node.y + 1) to 1.0,
+                GridNode(node.x, node.y - 1) to 1.0,
+                GridNode(node.x + 1, node.y + 1) to 1.414,
+                GridNode(node.x + 1, node.y - 1) to 1.414,
+                GridNode(node.x - 1, node.y + 1) to 1.414,
+                GridNode(node.x - 1, node.y - 1) to 1.414,
+            )
+        }
+
+        private fun heuristic(from: GridNode, to: GridNode): Double {
+            val dx = (from.x - to.x).toDouble()
+            val dy = (from.y - to.y).toDouble()
+            return kotlin.math.sqrt(dx * dx + dy * dy)
+        }
+
+        private fun reconstructPath(
+            cameFrom: Map<GridNode, GridNode>,
+            end: GridNode
+        ): List<GridNode> {
+            val path = mutableListOf(end)
+            var current = end
+            while (true) {
+                val previous = cameFrom[current] ?: break
+                current = previous
+                path += current
+            }
+            return path.asReversed()
+        }
     }
 }
+
+private data class GridNode(val x: Int, val y: Int)
+
+private data class SearchNode(
+    val node: GridNode,
+    val gScore: Double,
+    val fScore: Double
+)
