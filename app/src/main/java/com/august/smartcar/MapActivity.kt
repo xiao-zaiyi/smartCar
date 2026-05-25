@@ -597,7 +597,7 @@ class MapActivity : ComponentActivity() {
                     }
                 }
 
-                neighborsOf(current).forEach { neighbor, stepCost ->
+                neighborsOf(current).forEach { (neighbor, stepCost) ->
                     if (neighbor in blocked) return@forEach
                     if (abs(neighbor.x) > A_STAR_GRID_SIZE || abs(neighbor.y) > A_STAR_GRID_SIZE) return@forEach
 
