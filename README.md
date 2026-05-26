@@ -108,7 +108,7 @@
 smartCar/
 ├─ app/        Android 客户端
 ├─ hardware/   树莓派侧控制程序、systemd 服务与启动脚本
-├─ doc/        PRD、通信协议、论文基础说明
+├─ doc/        PRD、通信协议、论文基础说明与项目图片
 └─ README.md
 ```
 
@@ -256,3 +256,29 @@ systemctl status smartcar.service mediamtx.service
 - [产品需求文档 PRD](./doc/PRD.md)
 - [通信协议文档 API](./doc/API.md)
 - [论文基础说明 THESIS](./doc/THESIS_SYSTEM_OVERVIEW.md)
+
+## 项目展示
+
+### 硬件实物
+
+整车安装示意：
+
+![整车安装示意](doc/images/hardware/hardware-assembly-overview.jpeg)
+
+树莓派接线示意：
+
+![树莓派接线示意](doc/images/hardware/hardware-wiring-diagram.jpeg)
+
+### App 界面
+
+监控状态页：
+
+![监控状态页](doc/images/app/app-monitor.jpg)
+
+控制与视频页：
+
+![控制与视频页](doc/images/app/app-control-video.png)
+
+地图与导航页：
+
+![地图与导航页](doc/images/app/app-map-navigation.png)
