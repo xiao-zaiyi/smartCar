@@ -70,7 +70,9 @@ class MapActivity : ComponentActivity() {
     private val phoneLocationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
             if (!activityAlive || closing || mapReleased) return
-            latestPhoneLocation = LatLng(location.latitude, location.longitude)
+            latestPhoneLocation = applyPhoneLocationCalibration(
+                LatLng(location.latitude, location.longitude)
+            )
             shouldRecenterCamera = true
             renderMap()
         }
@@ -198,7 +200,7 @@ class MapActivity : ComponentActivity() {
     private fun refreshMapSnapshot() {
         if (!activityAlive || isFinishing || isDestroyed) return
         latestCarLocation = SmartCarSnapshotStore.loadLocation(this)
-        latestPhoneLocation = resolvePhoneLocation()
+        latestPhoneLocation = resolvePhoneLocation()?.let(::applyPhoneLocationCalibration)
         latestTelemetry = client.uiState.value.telemetry
         latestNavigationState = client.uiState.value.navigation
 
@@ -531,9 +533,23 @@ class MapActivity : ComponentActivity() {
         private const val FOCUS_PHONE = 1
         private const val FOCUS_CAR = 2
         private const val LOCATION_PERMISSION_REQUEST_CODE = 1001
+        // 手机定位固定校准量，按“实际坐标 - 手机上报坐标”计算。
+        // 当前校准样本：
+        // 当前地图显示：34.117835, 108.942331
+        // 实际位置应为：34.112439, 108.942331
+        // 在现有基础上继续做固定偏移校准。
+        private const val PHONE_LOCATION_LAT_OFFSET = -0.001486
+        private const val PHONE_LOCATION_LNG_OFFSET = 0.003938
         private const val A_STAR_GRID_SIZE = 25
         private const val A_STAR_METERS_PER_CELL = 1.5
         private const val A_STAR_MAX_EXPANSIONS = 2500
+
+        private fun applyPhoneLocationCalibration(raw: LatLng): LatLng {
+            return LatLng(
+                raw.latitude + PHONE_LOCATION_LAT_OFFSET,
+                raw.longitude + PHONE_LOCATION_LNG_OFFSET
+            )
+        }
 
         private fun distanceMeters(from: LatLng?, to: LatLng?): Double? {
             if (from == null || to == null) return null
