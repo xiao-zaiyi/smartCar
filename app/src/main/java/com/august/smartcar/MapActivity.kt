@@ -216,7 +216,8 @@ class MapActivity : ComponentActivity() {
         val phoneLatLng = latestPhoneLocation
         val carLatLng = latestCarLocation.toLatLng()
         val targetLatLng = selectedTargetPoint ?: latestNavigationState.toTargetLatLng()
-        val routePoints = buildPlannedRoute(carLatLng, targetLatLng, latestTelemetry, latestCarLocation)
+        val routePoints =
+            buildPlannedRoute(carLatLng, targetLatLng, latestTelemetry, latestCarLocation)
 
         activeMap.clear()
 
@@ -407,17 +408,29 @@ class MapActivity : ComponentActivity() {
         val manager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         locationManager = manager
         val providers = buildList {
-            if (runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            if (runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(
+                    false
+                )
+            ) {
                 add(LocationManager.GPS_PROVIDER)
             }
-            if (runCatching { manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            if (runCatching { manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(
+                    false
+                )
+            ) {
                 add(LocationManager.NETWORK_PROVIDER)
             }
         }
 
         providers.forEach { provider ->
             runCatching {
-                manager.requestLocationUpdates(provider, 1000L, 0.5f, phoneLocationListener, Looper.getMainLooper())
+                manager.requestLocationUpdates(
+                    provider,
+                    1000L,
+                    0.5f,
+                    phoneLocationListener,
+                    Looper.getMainLooper()
+                )
             }
         }
     }
@@ -440,12 +453,19 @@ class MapActivity : ComponentActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         if (!fineGranted && !coarseGranted) return null
 
-        val locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val locationManager =
+            getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
         val providers = buildList {
-            if (runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            if (runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(
+                    false
+                )
+            ) {
                 add(LocationManager.GPS_PROVIDER)
             }
-            if (runCatching { locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            if (runCatching { locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(
+                    false
+                )
+            ) {
                 add(LocationManager.NETWORK_PROVIDER)
             }
         }
@@ -463,7 +483,7 @@ class MapActivity : ComponentActivity() {
         val lat = latitude ?: return null
         val lng = longitude ?: return null
         if (!valid) return null
-        return LatLng(lat, lng)
+        return LatLng(lat + CAR_LOCATION_LAT_OFFSET, lng + CAR_LOCATION_LNG_OFFSET)
     }
 
     private fun NavigationState.toTargetLatLng(): LatLng? {
@@ -488,9 +508,11 @@ class MapActivity : ComponentActivity() {
     }
 
     private fun CarLocation.toDisplaySummary(carLatLng: LatLng?): String {
-        val altitudeText = altitudeM?.let { String.format(Locale.getDefault(), "%.1f m", it) } ?: "--"
+        val altitudeText =
+            altitudeM?.let { String.format(Locale.getDefault(), "%.1f m", it) } ?: "--"
         val speedText = speedMps?.let { String.format(Locale.getDefault(), "%.2f m/s", it) } ?: "--"
-        val headingText = headingDeg?.let { String.format(Locale.getDefault(), "%.1f°", it) } ?: "--"
+        val headingText =
+            headingDeg?.let { String.format(Locale.getDefault(), "%.1f°", it) } ?: "--"
         val satellitesText = satellites?.toString() ?: "--"
         return buildString {
             append("小车：")
@@ -533,13 +555,16 @@ class MapActivity : ComponentActivity() {
         private const val FOCUS_PHONE = 1
         private const val FOCUS_CAR = 2
         private const val LOCATION_PERMISSION_REQUEST_CODE = 1001
-        // 手机定位固定校准量，按“实际坐标 - 手机上报坐标”计算。
-        // 当前校准样本：
-        // 当前地图显示：34.117835, 108.942331
-        // 实际位置应为：34.112439, 108.942331
+
+        // 手机定位固定校准量，按”实际坐标 - 手机上报坐标”计算。
         // 在现有基础上继续做固定偏移校准。
-        private const val PHONE_LOCATION_LAT_OFFSET = -0.001486
-        private const val PHONE_LOCATION_LNG_OFFSET = 0.003938
+        private const val PHONE_LOCATION_LAT_OFFSET = -0.001466
+        private const val PHONE_LOCATION_LNG_OFFSET = 0.004612
+
+        // 小车定位固定校准量，按”实际坐标 - 小车上报坐标”计算。
+        // TODO: 根据实际测量数据填写校准偏移值。
+        private const val CAR_LOCATION_LAT_OFFSET = -0.001466
+        private const val CAR_LOCATION_LNG_OFFSET = 0.004612
         private const val A_STAR_GRID_SIZE = 25
         private const val A_STAR_METERS_PER_CELL = 1.5
         private const val A_STAR_MAX_EXPANSIONS = 2500
@@ -585,9 +610,12 @@ class MapActivity : ComponentActivity() {
             carLocation: CarLocation
         ): List<LatLng> {
             val latScale = 111320.0
-            val lngScale = 111320.0 * kotlin.math.abs(cos(Math.toRadians(start.latitude))).coerceAtLeast(0.000001)
-            val goalX = ((goal.longitude - start.longitude) * lngScale / A_STAR_METERS_PER_CELL).roundToInt()
-            val goalY = ((goal.latitude - start.latitude) * latScale / A_STAR_METERS_PER_CELL).roundToInt()
+            val lngScale = 111320.0 * kotlin.math.abs(cos(Math.toRadians(start.latitude)))
+                .coerceAtLeast(0.000001)
+            val goalX =
+                ((goal.longitude - start.longitude) * lngScale / A_STAR_METERS_PER_CELL).roundToInt()
+            val goalY =
+                ((goal.latitude - start.latitude) * latScale / A_STAR_METERS_PER_CELL).roundToInt()
             if (abs(goalX) > A_STAR_GRID_SIZE || abs(goalY) > A_STAR_GRID_SIZE) {
                 return listOf(start, goal)
             }
@@ -621,7 +649,13 @@ class MapActivity : ComponentActivity() {
                     if (tentativeG < (gScore[neighbor] ?: Double.POSITIVE_INFINITY)) {
                         cameFrom[neighbor] = current
                         gScore[neighbor] = tentativeG
-                        frontier.add(SearchNode(neighbor, tentativeG, tentativeG + heuristic(neighbor, goalNode)))
+                        frontier.add(
+                            SearchNode(
+                                neighbor,
+                                tentativeG,
+                                tentativeG + heuristic(neighbor, goalNode)
+                            )
+                        )
                     }
                 }
             }
@@ -641,9 +675,15 @@ class MapActivity : ComponentActivity() {
             val rightX = cos(headingRad)
             val rightY = -sin(headingRad)
 
-            fun addObstacle(centerForwardMeters: Double, centerRightMeters: Double, radiusCells: Int) {
-                val centerX = ((forwardX * centerForwardMeters + rightX * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
-                val centerY = ((forwardY * centerForwardMeters + rightY * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
+            fun addObstacle(
+                centerForwardMeters: Double,
+                centerRightMeters: Double,
+                radiusCells: Int
+            ) {
+                val centerX =
+                    ((forwardX * centerForwardMeters + rightX * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
+                val centerY =
+                    ((forwardY * centerForwardMeters + rightY * centerRightMeters) / A_STAR_METERS_PER_CELL).roundToInt()
                 for (dx in -radiusCells..radiusCells) {
                     for (dy in -radiusCells..radiusCells) {
                         if (dx * dx + dy * dy <= radiusCells * radiusCells) {
